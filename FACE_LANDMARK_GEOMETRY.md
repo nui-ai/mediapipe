@@ -157,6 +157,8 @@ The reconstruction proceeds as follows:
 
 The Procrustes fit minimizes the weighted squared distances between corresponding canonical and runtime points under one uniform scale, one proper rotation, and one translation. Internally, square-root weights turn that objective into ordinary matrix least squares. Weighted centering removes translation, a singular-value decomposition of the cross-covariance supplies the best rotation without reflection, scalar projection supplies scale, and the weighted mean residual supplies translation.
 
+[`specs/FACE_GEOMETRY_PROCRUSTES_BOOTSTRAP.md`](specs/FACE_GEOMETRY_PROCRUSTES_BOOTSTRAP.md) explains why this conversion invokes the complete weighted Procrustes solver three times, why the first two invocations retain only scale, and how those scales bootstrap the perspective reconstruction used by the final pose fit.
+
 The resulting mesh contains 468 XYZ vertex positions with the canonical UV coordinates and triangle indices. Applying its pose transform and the matching virtual-camera projection reproduces the original screen-space X and Y positions.
 
 The word “metric” describes the chosen coordinate system and its canonical centimetre scale. It does not guarantee that the reconstructed subject has the true physical size of the canonical model. Translation and scale accuracy depend on the assumed field of view, the weak-perspective depth predictions, landmark accuracy, and how closely the subject’s face resembles the canonical size and proportions.
