@@ -21,6 +21,8 @@ Parity claims:
 # Branch Information
 The [`core-current`](https://github.com/nui-ai/mediapipe/tree/core-current) branch is maintained for Core's hand and face inference. It provides the mediapipe-pipeline liberated hand tracking implementation and equivalent face landmark tracking.
 
+On `rustification`, build the [Rust tracking crate](rust/mediapipe_tracking/README.md) with `cargo build --locked --release` from this directory. The crate uses the [native TensorFlow Lite bundle](mediapipe/liberated/tflite_runtime/README.md) for CPU inference.
+
 # Liberation Process Overview
 
 This work was made possible by developing a set of verification mains which verified after each step of the gradual liberation process, that the output per frame of the current code is the same as that of the original pipeline:

@@ -1,0 +1,41 @@
+[package]
+name = "nui-mediapipe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+build = "rust/mediapipe_tracking/build.rs"
+links = "nui_tflite"
+
+[lib]
+path = "rust/mediapipe_tracking/src/lib.rs"
+
+[features]
+bundled-runtime = []
+
+[dependencies]
+libloading = "0.8.9"
+nalgebra = { version = "=0.33.3", default-features = false, features = ["std"] }
+prost = "0.14.4"
+
+[build-dependencies]
+prost-build = "0.14.4"
+protoc-bin-vendored = "3"
+
+[dev-dependencies]
+libc = "0.2"
+
+[[example]]
+name = "tflite-runtime-check"
+path = "rust/mediapipe_tracking/examples/tflite_runtime_check.rs"
+
+[[example]]
+name = "sequence_parity"
+path = "rust/mediapipe_tracking/examples/sequence_parity.rs"
+
+[[example]]
+name = "attention_parity"
+path = "rust/mediapipe_tracking/examples/attention_parity.rs"
+
+[[example]]
+name = "face_geometry_parity"
+path = "rust/mediapipe_tracking/examples/face_geometry_parity.rs"

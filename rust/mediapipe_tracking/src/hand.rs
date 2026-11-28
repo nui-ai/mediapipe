@@ -1,0 +1,243 @@
+//! Detects palms and tracks hand landmark regions across ordered RGB frames.
+
+use std::f32::consts::FRAC_PI_2;
+use std::path::Path;
+
+use crate::detection;
+use crate::preprocess::{Border, Region, RgbImage, crop};
+pub use crate::roi::TrackingRect as HandRect;
+use crate::roi::{merge_regions, normalize_radians, rotation_between};
+use crate::tflite::{Model, Runtime};
+
+const PALM_SIDE: usize = 192;
+const LANDMARK_SIDE: usize = 224;
+const LANDMARK_COUNT: usize = 21;
+const PALM_MODEL: &str = "mediapipe/modules/palm_detection/palm_detection_full.tflite";
+const LANDMARK_MODEL: &str = "mediapipe/modules/hand_landmark/hand_landmark_full.tflite";
+const SCORE_THRESHOLD: f32 = 0.5;
+
+/// The top handedness label from the landmark model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handedness {
+    Left,
+    Right,
+}
+
+/// Viewport and object landmarks from one accepted hand, plus their model confidences.
+pub struct Hand {
+    pub viewport_landmarks: [[f32; 3]; LANDMARK_COUNT],
+    pub object_landmarks: [[f32; 3]; LANDMARK_COUNT],
+    pub presence_score: f32,
+    pub handedness: Handedness,
+    pub handedness_score: f32,
+    pub rect_from_landmarks: HandRect,
+}
+
+/// Palm detector information for the current frame's surviving boxes.
+pub struct PalmDetection {
+    pub score: f32,
+    pub detected: HandRect,
+    pub oriented: HandRect,
+    pub expanded: HandRect,
+}
+
+/// Accepted hands and diagnostic boxes from any detector pass.
+pub struct FrameResult {
+    pub hands: Vec<Hand>,
+    pub palm_detections: Vec<PalmDetection>,
+}
+
+/// Owns the two hand models and the regions retained from previous landmarks.
+pub struct Tracker {
+    max_hands: usize,
+    detector: Model,
+    landmarks: Model,
+    anchors: Vec<[f32; 2]>,
+    previous: Vec<HandRect>,
+}
+
+impl Tracker {
+    /// Opens the full palm and landmark models beneath the specified asset root.
+    pub fn new(runtime: &Runtime, assets: &Path, max_hands: usize) -> Result<Self, String> {
+        Ok(Self {
+            max_hands,
+            detector: runtime.open(&assets.join(PALM_MODEL), 1, false)?,
+            landmarks: runtime.open(&assets.join(LANDMARK_MODEL), 1, false)?,
+            anchors: detection::anchor_centers(PALM_SIDE),
+            previous: Vec::new(),
+        })
+    }
+
+    /// Detects additional regions when needed, then updates hands and tracking state.
+    pub fn process(&mut self, image: &RgbImage<'_>) -> Result<FrameResult, String> {
+        let dimensions = image.size().map(|side| side as f32);
+        let palm_detections = if self.previous.len() < self.max_hands {
+            self.detect(image, dimensions)?
+        } else {
+            Vec::new()
+        };
+        let candidates = merge_regions(
+            palm_detections.iter().map(|palm| palm.expanded),
+            &self.previous,
+        );
+        let mut hands = Vec::new();
+        for region in candidates {
+            if let Some(hand) = self.infer(image, region, dimensions)? {
+                hands.push(hand);
+            }
+        }
+        self.previous.clear();
+        self.previous
+            .extend(hands.iter().map(|hand| hand.rect_from_landmarks));
+        Ok(FrameResult {
+            hands,
+            palm_detections,
+        })
+    }
+
+    /// Projects weighted palm detections out of the letterboxed image.
+    fn detect(
+        &mut self,
+        image: &RgbImage<'_>,
+        dimensions: [f32; 2],
+    ) -> Result<Vec<PalmDetection>, String> {
+        let shape = [PALM_SIDE; 2];
+        let (region, padding) = Region::full(image).letterboxed(shape);
+        let input = crop(image, region, shape, Border::Zero, [0.0, 1.0])?;
+        let outputs = self.detector.invoke(&input)?;
+        let detections =
+            detection::decode::<7>(&outputs, &self.anchors, PALM_SIDE as f32, SCORE_THRESHOLD)?;
+        let [width, height] = padding.map(|value| 1.0 - 2.0 * value);
+        let unpad = |[x, y]: [f32; 2]| [(x - padding[0]) / width, (y - padding[1]) / height];
+        Ok(detection::suppress(detections, self.max_hands)
+            .into_iter()
+            .map(|detection| {
+                let mut bounds = detection.bounds;
+                bounds.min = unpad(bounds.min);
+                bounds.size = [bounds.size[0] / width, bounds.size[1] / height];
+                let axes = [unpad(detection.keypoints[0]), unpad(detection.keypoints[2])];
+                let oriented = HandRect::aligned(bounds, axes, dimensions, FRAC_PI_2);
+                let detected = HandRect {
+                    rotation_radians: 0.0,
+                    ..oriented
+                };
+                let expanded = oriented.expanded(dimensions, 2.6, -0.5);
+                PalmDetection {
+                    score: detection.score,
+                    detected,
+                    oriented,
+                    expanded,
+                }
+            })
+            .collect())
+    }
+
+    /// Decodes the trained hand outputs and derives the next crop from the viewport landmarks.
+    fn infer(
+        &mut self,
+        image: &RgbImage<'_>,
+        region: HandRect,
+        dimensions: [f32; 2],
+    ) -> Result<Option<Hand>, String> {
+        let shape = [LANDMARK_SIDE; 2];
+        let (pixels, padding) = region.in_pixels(dimensions).letterboxed(shape);
+        let input = crop(image, pixels, shape, Border::Replicate, [0.0, 1.0])?;
+        let outputs = self.landmarks.invoke(&input)?;
+        let [viewport, presence, handedness, object] = outputs.as_slice() else {
+            return Err("expected four hand landmark output tensors".to_owned());
+        };
+        let [presence_score] = presence.as_slice() else {
+            return Err("expected one hand presence score".to_owned());
+        };
+        let [left_score] = handedness.as_slice() else {
+            return Err("expected one hand handedness score".to_owned());
+        };
+        if *presence_score < SCORE_THRESHOLD {
+            return Ok(None);
+        }
+        let (handedness, handedness_score) = if *left_score >= 0.5 {
+            (Handedness::Left, *left_score)
+        } else {
+            (Handedness::Right, 1.0 - left_score)
+        };
+
+        let [width, height] = padding.map(|value| 1.0 - 2.0 * value);
+        let mut viewport_landmarks = read_points(viewport)?;
+        for point in &mut viewport_landmarks {
+            let [x, y, z] = point.map(|value| value / LANDMARK_SIDE as f32);
+            *point = [
+                (x - padding[0]) / width,
+                (y - padding[1]) / height,
+                z / 0.4 / width,
+            ];
+        }
+        region.project_landmarks(&mut viewport_landmarks);
+
+        let (sin, cos) = region.rotation_radians.sin_cos();
+        let object_landmarks =
+            read_points(object)?.map(|[x, y, z]| [cos * x - sin * y, sin * x + cos * y, z]);
+        let rect_from_landmarks =
+            landmark_rect(&viewport_landmarks, dimensions).expanded(dimensions, 2.0, -0.1);
+        Ok(Some(Hand {
+            viewport_landmarks,
+            object_landmarks,
+            presence_score: *presence_score,
+            handedness,
+            handedness_score,
+            rect_from_landmarks,
+        }))
+    }
+}
+
+/// Interprets a model output as 21 XYZ landmarks.
+fn read_points(values: &[f32]) -> Result<[[f32; 3]; LANDMARK_COUNT], &'static str> {
+    let (points, remainder) = values.as_chunks::<3>();
+    if !remainder.is_empty() {
+        return Err("hand output tensor contains a partial XYZ point");
+    }
+    points.try_into().map_err(|_| "expected 21 hand landmarks")
+}
+
+/// Fits an oriented rectangle around the wrist and lower finger joints.
+fn landmark_rect(points: &[[f32; 3]; LANDMARK_COUNT], dimensions: [f32; 2]) -> HandRect {
+    let [width, height] = dimensions;
+    let wrist = [points[0][0], points[0][1]];
+    let finger_center = std::array::from_fn(|axis| {
+        ((points[5][axis] + points[13][axis]) * 0.5 + points[9][axis]) * 0.5
+    });
+    let rotation = rotation_between(wrist, finger_center, dimensions, FRAC_PI_2);
+    let partial =
+        [0, 1, 2, 3, 5, 6, 9, 10, 13, 14, 17, 18].map(|index| [points[index][0], points[index][1]]);
+    let (min, max) = point_bounds(&partial);
+    let center = [(max[0] + min[0]) * 0.5, (max[1] + min[1]) * 0.5];
+    let (sin, cos) = normalize_radians(-rotation).sin_cos();
+    let rotated = partial.map(|[x, y]| {
+        let (x, y) = ((x - center[0]) * width, (y - center[1]) * height);
+        [x * cos - y * sin, x * sin + y * cos]
+    });
+    let (min, max) = point_bounds(&rotated);
+    let (x, y) = ((max[0] + min[0]) * 0.5, (max[1] + min[1]) * 0.5);
+    let (sin, cos) = rotation.sin_cos();
+    HandRect {
+        center: [
+            (x * cos - y * sin + width * center[0]) / width,
+            (x * sin + y * cos + height * center[1]) / height,
+        ],
+        size: [(max[0] - min[0]) / width, (max[1] - min[1]) / height],
+        rotation_radians: rotation,
+    }
+}
+
+/// Computes the native hand fitting extrema for selected points.
+fn point_bounds(points: &[[f32; 2]]) -> ([f32; 2], [f32; 2]) {
+    let mut min = [f32::MAX; 2];
+    // Preserve the native fit's positive lower bound for a maximum.
+    let mut max = [f32::MIN_POSITIVE; 2];
+    for point in points {
+        for axis in 0..2 {
+            min[axis] = min[axis].min(point[axis]);
+            max[axis] = max[axis].max(point[axis]);
+        }
+    }
+    (min, max)
+}

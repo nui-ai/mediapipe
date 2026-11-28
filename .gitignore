@@ -60,6 +60,7 @@ mediapipe_analysis/analysis/output/
 
 # Rust ignores (specific to rust/ folder)
 rust/target/
+/target/
 rust/*.rs.bk
 rust/*.dSYM/
 rust/coverage/
