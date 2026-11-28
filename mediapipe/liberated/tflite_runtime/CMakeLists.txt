@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 project(nui_tflite_runtime LANGUAGES C CXX)
 
+# See README.md#why-we-build-the-pinned-runtime-from-source for the dependency rationale.
 include(FetchContent)
 
 get_filename_component(MEDIAPIPE_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)

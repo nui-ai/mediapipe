@@ -6,6 +6,7 @@ use std::process::Command;
 
 use super::{GEOMETRY, METADATA_FILE};
 
+// See mediapipe/liberated/tflite_runtime/README.md#why-we-build-the-pinned-runtime-from-source.
 const RUNTIME_PROJECT: &str = "mediapipe/liberated/tflite_runtime";
 const LIBRARY: &str = "libnui_tflite.so";
 

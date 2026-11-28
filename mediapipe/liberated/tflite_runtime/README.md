@@ -1,6 +1,37 @@
-# Standalone CPU tracking runtime
+# Building TensorFlow Lite for hand and face landmark inference
 
-This CMake project builds `libnui_tflite.so` from the TensorFlow revision and XNNPACK dependency pins in MediaPipe's `WORKSPACE`. It builds the shared TFLite C interface, XNNPACK, and the three CPU Attention operators with the existing registration bridge. The model staging script places the two checked-in hand models and the three checksum-pinned face models under their usual MediaPipe paths.
+This CMake project builds `libnui_tflite.so`, the library that runs hand and face
+model inference for `nui-mediapipe`. It includes the TensorFlow Lite C API, the
+XNNPACK CPU delegate, and the three custom operators used by the Attention face
+model. The staging script copies the two checked-in hand models and downloads
+the three checksum-pinned face models into the bundle.
+
+## Why we build the pinned runtime from source
+
+The Attention face model requires three version-2 CPU operators:
+`Landmarks2TransformMatrix`, `TransformTensorBilinear`, and `TransformLandmarks`.
+The MediaPipe kernels use attribute parsers added by our TensorFlow patch. The
+native bridge registers those kernels with TFLite and creates the XNNPACK
+delegate using the TFLite headers from the same build. Building them together
+gives Rust callers one shared library with the TFLite C API and the MediaPipe
+entry points they need. A stock upstream TFLite binary lacks those MediaPipe
+entry points and patched parsers. [Bridge](../tflite_bridge.cc) · [TensorFlow patch](../../../third_party/org_tensorflow_custom_ops.diff)
+
+TensorFlow Lite and XNNPACK both affect model outputs and inference speed. The
+CMake build uses the TensorFlow, XNNPACK, cpuinfo, and pthreadpool revisions
+selected for the Bazel reference build. cpuinfo detects the CPU features used
+to select kernels at runtime, and pthreadpool supplies their worker threads.
+FXdiv and FP16 supply headers from the revisions selected by the pinned
+TensorFlow checkout's Bazel configuration. The pinned TensorFlow CMake project
+selects the remaining dependencies, including Abseil, Eigen, and FlatBuffers.
+These choices keep a clean build from picking up a newer upstream release
+silently. CMake verifies the checksums of the archives declared here. [MediaPipe WORKSPACE](../../../WORKSPACE) · [CMake source pins](CMakeLists.txt)
+
+With these pins, the CMake build matched the Bazel runtime bit for bit on the
+verifier inputs for all five models and on a captured Attention input. When
+evaluating a dependency update, use the comparison below to check model outputs
+and invocation time. A prebuilt bundle can give consumers the same runtime by
+packaging the verified library and models from this build for the target platform.
 
 ## Build and test
 
