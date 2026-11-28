@@ -24,6 +24,8 @@ pub(super) fn build(root: &Path, output: &Path) -> Result<(), Box<dyn std::error
         "mediapipe/modules/palm_detection/palm_detection_full.tflite",
         "mediapipe/modules/hand_landmark/hand_landmark_full.tflite",
         "third_party/org_tensorflow_custom_ops.diff",
+        "third_party/licenses/opencv-4.10.0",
+        "LICENSE",
     ] {
         println!("cargo:rerun-if-changed={}", root.join(input).display());
     }
@@ -56,6 +58,15 @@ pub(super) fn build(root: &Path, output: &Path) -> Result<(), Box<dyn std::error
             .arg(format!("-DNUI_MODEL_ROOT={}", bundle.display()))
             .arg("-P")
             .arg(project.join("stage_models.cmake")),
+    )?;
+    run(
+        "stage the tracking licenses and source",
+        Command::new("cmake")
+            .arg("--install")
+            .arg(&build)
+            .arg("--prefix")
+            .arg(&bundle)
+            .args(["--component", "nui_tflite_notices"]),
     )?;
 
     let lib_dir = bundle.join("lib");

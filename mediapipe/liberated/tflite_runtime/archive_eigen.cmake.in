@@ -1,0 +1,9 @@
+# Include the exact Eigen header trees used by TFLite, with their license files.
+set(archive "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/licenses/eigen/eigen-source.tar.gz")
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" -E tar czf "${archive}.tmp" --
+    Eigen unsupported/Eigen COPYING.MPL2 COPYING.README COPYING.APACHE COPYING.BSD COPYING.MINPACK
+  WORKING_DIRECTORY "@eigen_source@"
+  COMMAND_ERROR_IS_FATAL ANY
+)
+file(RENAME "${archive}.tmp" "${archive}")

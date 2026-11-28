@@ -1,4 +1,7 @@
 //! Decodes face mesh tensors and applies attention refinements in MediaPipe vertex order.
+//!
+//! Adapts the refinement mappings and iris depth rules from MediaPipe's
+//! `tensors_to_face_landmarks_with_attention.pbtxt` for direct Rust tensor decoding.
 
 use crate::detection::sigmoid;
 

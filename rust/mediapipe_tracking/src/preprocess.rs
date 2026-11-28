@@ -1,4 +1,11 @@
 //! Samples rotated regions of borrowed RGB images into MediaPipe model tensors.
+//!
+//! ROI padding adapts `PadRoi` from MediaPipe's `image_to_tensor_utils.cc` to
+//! Rust region values. Copyright 2020 The MediaPipe Authors (Apache-2.0).
+//!
+//! The rotated corner calculation, perspective sampling, and homography solver
+//! adapt OpenCV 4.10.0 routines to Rust. Their source references and license
+//! notices are in `third_party/licenses/opencv-4.10.0/`.
 
 use nalgebra::{Matrix3, Vector3};
 

@@ -50,6 +50,10 @@ cargo run --locked --release --example tflite-runtime-check -- \
 
 The Rust checker loads the shared library, resolves the tracking runtime's C entry points, and invokes all five models with XNNPACK. It checks output tensor lengths, finite values, and repeatability. For Attention it registers the three existing custom operators before creating the interpreter.
 
+The CMake install and Cargo's `bundled-runtime` build also stage `licenses/`
+with the OpenCV attribution, native license texts, and corresponding Eigen
+source. [License inventory and packaging handoff](LICENSES.md) · [OpenCV attribution](../../../third_party/licenses/opencv-4.10.0/README.md)
+
 ## Compare with a reference
 
 Pass a previously built runtime as a third argument. The optional fourth argument is a captured little-endian float32 Attention input tensor with shape `[1, 192, 192, 3]`.

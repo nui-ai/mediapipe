@@ -1,4 +1,10 @@
+// Copyright 2023 The MediaPipe Authors.
+// SPDX-License-Identifier: Apache-2.0
+
 //! Canonical-to-runtime face pose estimated from MediaPipe screen landmarks.
+//!
+//! Adapts MediaPipe's `geometry_pipeline.cc` and `procrustes_solver.cc` to
+//! single-face pose estimation with nalgebra and a cached canonical fit basis.
 
 use nalgebra::{Matrix3, Matrix4, Vector3};
 use prost::Message;

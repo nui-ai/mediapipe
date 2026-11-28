@@ -1,4 +1,7 @@
 //! Tracks base or attention face landmarks across ordered RGB frames.
+//!
+//! Ports the tracking stages assembled in `mediapipe/liberated/face_tracking.cc`
+//! to Rust with borrowed RGB frames and state owned by each tracker.
 
 use std::path::Path;
 

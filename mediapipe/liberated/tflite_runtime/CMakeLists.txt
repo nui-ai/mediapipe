@@ -105,3 +105,4 @@ if(Git_FOUND)
 endif()
 
 install(TARGETS nui_tflite LIBRARY DESTINATION lib)
+include(runtime_licenses.cmake)
