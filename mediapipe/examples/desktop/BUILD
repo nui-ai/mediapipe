@@ -6,6 +6,11 @@ package(default_visibility = [
     "//visibility:public",
 ])
 
+cc_library(
+    name = "nui_mediapipe_source_provenance",
+    hdrs = ["nui_mediapipe_source_provenance.h"],
+)
+
 mediapipe_proto_library(
     name = "pipeline_output_proto",
     srcs = ["pipeline_output.proto"],

@@ -1,5 +1,6 @@
 #include <cstdint>
 
+#include "mediapipe/examples/desktop/nui_mediapipe_source_provenance.h"
 #include "mediapipe/util/tflite/operations/landmarks_to_transform_matrix.h"
 #include "mediapipe/util/tflite/operations/transform_landmarks.h"
 #include "mediapipe/util/tflite/operations/transform_tensor_bilinear.h"
@@ -25,4 +26,17 @@ extern "C" TfLiteDelegate* nui_tflite_create_xnnpack(int32_t threads) {
   auto options = TfLiteXNNPackDelegateOptionsDefault();
   options.num_threads = threads;
   return TfLiteXNNPackDelegateCreate(&options);
+}
+
+// Report the source identity embedded in this loaded inference runtime.
+extern "C" const char* nui_tflite_source_commit() {
+  return nui_ai_mediapipe_source_provenance::SourceCommit();
+}
+
+extern "C" int nui_tflite_source_dirty() {
+  return nui_ai_mediapipe_source_provenance::SourceDirty();
+}
+
+extern "C" int nui_tflite_built_by_core_build_rs() {
+  return nui_ai_mediapipe_source_provenance::LibraryBuiltByCoreBuildRs();
 }

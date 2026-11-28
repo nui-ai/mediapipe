@@ -152,14 +152,23 @@ cc_binary(
     ],
 )
 
-# The Rust trackers run models through TFLite's C API. Only delegate
-# configuration and MediaPipe's attention operator registration live here.
+# Shared CPU inference runtime and model assets for the Rust trackers.
 cc_binary(
     name = "libnui_tflite.so",
     srcs = ["tflite_bridge.cc"],
-    linkopts = ["-Wl,--no-as-needed"],
+    data = [
+        "//mediapipe/modules/face_detection:face_detection_short_range.tflite",
+        "//mediapipe/modules/face_landmark:face_landmark.tflite",
+        "//mediapipe/modules/face_landmark:face_landmark_with_attention.tflite",
+        "//mediapipe/tasks/cc/vision/face_geometry/data:geometry_pipeline_metadata_landmarks",
+    ],
+    linkopts = [
+        "-Wl,--no-as-needed",
+        "-Wl,-soname,libnui_tflite.so",
+    ],
     linkshared = True,
     deps = [
+        "//mediapipe/examples/desktop:nui_mediapipe_source_provenance",
         "//mediapipe/util/tflite/operations:landmarks_to_transform_matrix",
         "//mediapipe/util/tflite/operations:transform_landmarks",
         "//mediapipe/util/tflite/operations:transform_tensor_bilinear",

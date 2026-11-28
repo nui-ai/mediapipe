@@ -1,11 +1,10 @@
-// Compile-time source provenance shared by the nui.ai hand and face C APIs.
+// Compile-time source provenance shared by the nui.ai tracking libraries.
 //
 // A compiled C++ library cannot ask Git which source revision produced it:
 // after compilation it has neither a source checkout nor necessarily a Git
 // executable. The build process therefore supplies that information to the
 // C++ compiler. Core's build.rs uses Bazel's `--per_file_copt` option to pass
-// definitions of the following form only while compiling the hand and face C
-// API source files:
+// definitions of the following form while compiling the TFLite bridge:
 //
 //   -DNUI_AI_MEDIAPIPE_SOURCE_COMMIT=<full Git object name>
 //   -DNUI_AI_MEDIAPIPE_SOURCE_DIRTY=0
@@ -18,10 +17,8 @@
 // value appeared at the top of the source file. The accessors below turn those
 // definitions into ordinary C++ string/integer constants. Compilation places
 // the string bytes and accessor machine code in an object file, and the final
-// link consequently places them inside libhand_tracking_c_api.so or
-// libface_tracking_c_api.so. Scoping the options to these two source files also
-// prevents a changed commit value from recompiling unrelated MediaPipe and
-// OpenCV sources.
+// link consequently places them inside libnui_tflite.so. Scoping the options
+// to the bridge limits recompilation when the source identity changes.
 //
 // Nothing is read from Git, the environment, or the filesystem when a client
 // later asks the loaded library for these values. The answers physically
