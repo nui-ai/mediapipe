@@ -133,3 +133,38 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+cc_binary(
+    name = "face_geometry_parity_reference",
+    srcs = ["face_geometry_parity_reference.cc"],
+    data = [
+        "//mediapipe/tasks/cc/vision/face_geometry/data:geometry_pipeline_metadata_landmarks",
+    ],
+    deps = [
+        ":face_geometry_estimator",
+        "//mediapipe/examples/desktop:face_tracking_output_cc_proto",
+        "//mediapipe/framework/formats:landmark_cc_proto",
+        "//mediapipe/tasks/cc/vision/face_geometry/libs:geometry_pipeline_metadata_loader",
+        "//mediapipe/tasks/cc/vision/face_geometry/libs:procrustes_solver",
+        "//mediapipe/tasks/cc/vision/face_geometry/proto:geometry_pipeline_metadata_cc_proto",
+        "@com_google_protobuf//:protobuf",
+        "@eigen//:eigen3",
+    ],
+)
+
+# The Rust trackers run models through TFLite's C API. Only delegate
+# configuration and MediaPipe's attention operator registration live here.
+cc_binary(
+    name = "libnui_tflite.so",
+    srcs = ["tflite_bridge.cc"],
+    linkopts = ["-Wl,--no-as-needed"],
+    linkshared = True,
+    deps = [
+        "//mediapipe/util/tflite/operations:landmarks_to_transform_matrix",
+        "//mediapipe/util/tflite/operations:transform_landmarks",
+        "//mediapipe/util/tflite/operations:transform_tensor_bilinear",
+        "@org_tensorflow//tensorflow/lite/c:c_api",
+        "@org_tensorflow//tensorflow/lite/c:c_api_experimental",
+        "@org_tensorflow//tensorflow/lite/delegates/xnnpack:xnnpack_delegate",
+    ],
+)
