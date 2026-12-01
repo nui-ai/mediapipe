@@ -51,19 +51,12 @@ fn track_frame(
 }
 ```
 
-## Replay the liberation recording
+## Parity testing
 
-The `sequence_parity` example compares the Rust trackers with the C++ reference
-trackers on each frame of `sample-video-two-hands.avi`. Set `bundle_dir` to the
-staged native bundle and `reference` to the absolute path of the reference
-tracker's shared library. For `face-base` and `face-attention`, use
-`libface_tracking_c_api.so` and a maximum of `1`.
+The [parity testing guide](parity-testing-guide.md) covers face and hand
+recordings, tracking and pose replay against C++, and per-frame reports.
 
-```sh
-ffmpeg -loglevel error -i sample-video-two-hands.avi -pix_fmt rgb24 -f rawvideo - |
-  cargo run --locked --release --example sequence_parity -- hand "$reference" \
-  "$bundle_dir/lib/libnui_tflite.so" "$bundle_dir" 1280 720 3
-```
+### Earlier replay results
 
 The [face geometry parity example](face-geometry-parity.md) compares pose output
 from recorded landmarks. The `attention_parity` example compares an Attention

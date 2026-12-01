@@ -1,17 +1,19 @@
 use std::error::Error;
 use std::fs::{self, File};
 use std::hint::black_box;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::str::{FromStr, SplitWhitespace};
 use std::time::Instant;
 
 use nalgebra::{Matrix4, Vector3};
 use nui_mediapipe::geometry::FaceGeometry;
+use serde::Serialize;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum Kind {
     Pose,
     Fit,
@@ -41,6 +43,32 @@ impl Outcome {
             Self::Error => "error",
         }
     }
+
+    fn report(&self) -> PoseOutput<'_> {
+        PoseOutput {
+            status: self.label(),
+            matrix_column_major: match self {
+                Self::Pose(matrix) => Some(matrix.as_slice()),
+                Self::NoPose | Self::Error => None,
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct PoseOutput<'a> {
+    status: &'a str,
+    matrix_column_major: Option<&'a [f32]>,
+}
+
+#[derive(Serialize)]
+struct CaseReport<'a> {
+    case: &'a str,
+    kind: &'a Kind,
+    reference: PoseOutput<'a>,
+    candidate: PoseOutput<'a>,
+    metrics: Option<ErrorMetrics>,
+    failure: Option<&'a str>,
 }
 
 impl Case {
@@ -138,7 +166,7 @@ fn read_corpus(path: &Path) -> Result<Vec<Case>> {
         .collect()
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize)]
 struct ErrorMetrics {
     rotation_degrees: f64,
     relative_scale: f64,
@@ -147,9 +175,12 @@ struct ErrorMetrics {
 }
 
 impl ErrorMetrics {
-    fn between(actual: &Matrix4<f32>, expected: &Matrix4<f32>) -> Result<Self> {
+    fn between(
+        actual: &Matrix4<f32>,
+        expected: &Matrix4<f32>,
+    ) -> std::result::Result<Self, &'static str> {
         if !(actual.iter().chain(expected.iter()).all(|x| x.is_finite())) {
-            return Err("non-finite pose matrix".into());
+            return Err("non-finite pose matrix");
         }
         let actual = actual.cast::<f64>();
         let expected = expected.cast::<f64>();
@@ -158,7 +189,7 @@ impl ErrorMetrics {
         let actual_scale = actual_basis.column(0).norm();
         let expected_scale = expected_basis.column(0).norm();
         if actual_scale <= 0.0 || expected_scale <= 0.0 || actual_basis.determinant() <= 0.0 {
-            return Err("degenerate or reflected pose matrix".into());
+            return Err("degenerate or reflected pose matrix");
         }
 
         let rotation_delta = actual_basis / actual_scale - expected_basis / expected_scale;
@@ -191,7 +222,11 @@ impl std::fmt::Display for ErrorMetrics {
     }
 }
 
-fn compare(cases: &[Case], geometry: &FaceGeometry) -> Result<()> {
+fn compare(
+    cases: &[Case],
+    geometry: &FaceGeometry,
+    mut report: Option<BufWriter<File>>,
+) -> Result<usize> {
     const MAX_ROTATION_DEGREES: f64 = 0.01;
     const MAX_RELATIVE_SCALE: f64 = 1e-4;
     const MAX_TRANSLATION_CM: f64 = 0.005;
@@ -208,6 +243,8 @@ fn compare(cases: &[Case], geometry: &FaceGeometry) -> Result<()> {
             Ok(None) => Outcome::NoPose,
             Err(_) => Outcome::Error,
         };
+        let mut failure = None;
+        let mut errors = None;
         if actual.label() != case.expected.label() {
             eprintln!(
                 "{}: C++ {}, Rust {} {result:?}",
@@ -215,50 +252,71 @@ fn compare(cases: &[Case], geometry: &FaceGeometry) -> Result<()> {
                 case.expected.label(),
                 actual.label(),
             );
-            failures += 1;
-            continue;
-        }
-        if let (Outcome::Pose(actual), Outcome::Pose(expected)) = (&actual, &case.expected) {
-            let metrics = ErrorMetrics::between(actual, expected)?;
-            if case.kind == Kind::Pose && case.name == "above-cutoff" {
-                // This synthetic cloud spans only a few pixels. Check pose
-                // validity and report the differences at that inferred depth.
-                println!("{}: {metrics} (diagnostic)", case.name);
-                continue;
-            }
-            let reference_distance = expected.cast::<f64>().fixed_view::<3, 1>(0, 3).norm();
-            if metrics.rotation_degrees > MAX_ROTATION_DEGREES
-                || metrics.relative_scale > MAX_RELATIVE_SCALE
-                || metrics.translation_cm
-                    > MAX_TRANSLATION_CM + MAX_RELATIVE_TRANSLATION * reference_distance
-            {
-                eprintln!("{}: parity tolerance exceeded ({metrics})", case.name);
-                eprintln!(
-                    "  C++ translation {:?}, Rust translation {:?}",
-                    expected.fixed_view::<3, 1>(0, 3).into_owned().as_slice(),
-                    actual.fixed_view::<3, 1>(0, 3).into_owned().as_slice(),
-                );
-                failures += 1;
-            }
-            if case.is_recorded() {
-                recorded.accumulate(&metrics);
-                recorded_count += 1;
-            } else {
-                println!("{}: {metrics}", case.name);
+            failure = Some("different pose outcomes");
+        } else if let (Outcome::Pose(actual), Outcome::Pose(expected)) = (&actual, &case.expected) {
+            match ErrorMetrics::between(actual, expected) {
+                Err(error) => {
+                    eprintln!("{}: {error}", case.name);
+                    failure = Some(error);
+                }
+                Ok(metrics) if case.kind == Kind::Pose && case.name == "above-cutoff" => {
+                    // This synthetic cloud spans only a few pixels. Check pose
+                    // validity and report the differences at that inferred depth.
+                    println!("{}: {metrics} (diagnostic)", case.name);
+                    errors = Some(metrics);
+                }
+                Ok(metrics) => {
+                    let reference_distance = expected.cast::<f64>().fixed_view::<3, 1>(0, 3).norm();
+                    if metrics.rotation_degrees > MAX_ROTATION_DEGREES
+                        || metrics.relative_scale > MAX_RELATIVE_SCALE
+                        || metrics.translation_cm
+                            > MAX_TRANSLATION_CM + MAX_RELATIVE_TRANSLATION * reference_distance
+                    {
+                        eprintln!("{}: parity tolerance exceeded ({metrics})", case.name);
+                        eprintln!(
+                            "  C++ translation {:?}, Rust translation {:?}",
+                            expected.fixed_view::<3, 1>(0, 3).into_owned().as_slice(),
+                            actual.fixed_view::<3, 1>(0, 3).into_owned().as_slice(),
+                        );
+                        failure = Some("parity tolerance exceeded");
+                    }
+                    if case.is_recorded() {
+                        recorded.accumulate(&metrics);
+                        recorded_count += 1;
+                    } else {
+                        println!("{}: {metrics}", case.name);
+                    }
+                    errors = Some(metrics);
+                }
             }
         } else if case.is_recorded() {
             absent_recorded += 1;
         } else {
             println!("{}: both {}", case.name, actual.label());
         }
+        failures += usize::from(failure.is_some());
+        if let Some(writer) = &mut report {
+            serde_json::to_writer(
+                &mut *writer,
+                &CaseReport {
+                    case: &case.name,
+                    kind: &case.kind,
+                    reference: case.expected.report(),
+                    candidate: actual.report(),
+                    metrics: errors,
+                    failure,
+                },
+            )?;
+            writer.write_all(b"\n")?;
+        }
+    }
+    if let Some(writer) = &mut report {
+        writer.flush()?;
     }
     println!(
         "{recorded_count} recorded poses, {absent_recorded} recorded faces without pose. Maximum errors: {recorded}",
     );
-    if failures > 0 {
-        return Err(format!("{failures} cases exceeded parity criteria").into());
-    }
-    Ok(())
+    Ok(failures)
 }
 
 fn benchmark(name: &str, cases: &[&Case], geometry: &FaceGeometry) {
@@ -288,8 +346,12 @@ fn benchmark(name: &str, cases: &[&Case], geometry: &FaceGeometry) {
 
 fn main() -> Result<()> {
     let arguments: Vec<_> = std::env::args_os().collect();
-    let [_, metadata, corpus] = arguments.as_slice() else {
-        return Err("usage: face-geometry-parity <metadata.binarypb> <corpus.txt>".into());
+    let (metadata, corpus, report_path) = match arguments.as_slice() {
+        [_, metadata, corpus] => (metadata, corpus, None),
+        [_, metadata, corpus, flag, path] if flag == "--report" => (metadata, corpus, Some(path)),
+        _ => {
+            return Err("usage: face_geometry_parity <metadata.binarypb> <corpus.txt> [--report <poses.jsonl>]".into());
+        }
     };
     let geometry = FaceGeometry::from_metadata(&fs::read(metadata)?)?;
     let cases = read_corpus(Path::new(corpus))?;
@@ -304,7 +366,11 @@ fn main() -> Result<()> {
     if recorded.is_empty() || fits.is_empty() {
         return Err("expected recorded poses and weighted fits in the corpus".into());
     }
-    let comparison = compare(&cases, &geometry);
+    let report = report_path
+        .map(File::create_new)
+        .transpose()?
+        .map(BufWriter::new);
+    let failures = compare(&cases, &geometry, report)?;
     if recorded
         .iter()
         .chain(&fits)
@@ -313,5 +379,8 @@ fn main() -> Result<()> {
         benchmark("Rust recorded face pose", &recorded, &geometry);
         benchmark("Rust single weighted fit", &fits, &geometry);
     }
-    comparison
+    if failures > 0 {
+        return Err(format!("{failures} cases exceeded parity criteria").into());
+    }
+    Ok(())
 }

@@ -1,7 +1,8 @@
 //! Compares Rust trackers with the existing C ABI on the same decoded RGB frame sequence.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::io::{self, Read};
+use std::fs::File;
+use std::io::{self, BufWriter, Read, Write};
 use std::marker::PhantomData;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -9,9 +10,12 @@ use std::time::{Duration, Instant};
 
 use libloading::Library;
 use nui_mediapipe::{face, hand, preprocess::RgbImage, tflite::Runtime};
+use serde::Serialize;
 
 mod reference_abi;
+mod sequence_report;
 use reference_abi::{face as reference_face, hand as reference_hand};
+use sequence_report::{Differences, FaceFrame, HandFrame};
 
 type Process<T> =
     unsafe extern "C" fn(*mut c_void, *const u8, usize, usize, usize, *mut *mut T) -> c_int;
@@ -158,11 +162,50 @@ unsafe fn result_slice<T>(
 /// Reads the video from standard input and reports coordinate, classification and timing parity.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
-    let [_, mode, reference, native, assets, width, height, limit] = args.as_slice() else {
-        return Err("usage: sequence_parity <hand|face-base|face-attention> <reference.so> <libnui_tflite.so> <assets> <width> <height> <max-objects>".into());
+    let [
+        _,
+        mode,
+        reference,
+        native,
+        assets,
+        width,
+        height,
+        limit,
+        flags @ ..,
+    ] = args.as_slice()
+    else {
+        return Err("usage: sequence_parity <hand|face-base|face-attention> <reference.so> <libnui_tflite.so> <assets> <width> <height> <max-objects> [--report <frames.jsonl>] [--report-only]".into());
     };
     let [width, height] = [width.parse::<usize>()?, height.parse::<usize>()?];
     let limit = limit.parse::<u32>()?;
+    let mut report_path = None;
+    let mut report_only = false;
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "--report" if report_path.is_none() => {
+                report_path = Some(
+                    flags
+                        .next()
+                        .filter(|p| !p.starts_with("--"))
+                        .ok_or("--report requires an output path")?,
+                );
+            }
+            "--report-only" => report_only = true,
+            _ => return Err(format!("unexpected replay option {flag}").into()),
+        }
+    }
+    let report_file = report_path
+        .map(File::create_new)
+        .transpose()?
+        .map(BufWriter::new);
+    let options = ReplayOptions {
+        mode,
+        width,
+        height,
+        report_file,
+        report_only,
+    };
     let assets = Path::new(assets);
     // Both libraries are trusted build outputs supplied by the caller.
     let library = unsafe { Library::new(reference)? };
@@ -175,11 +218,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let mut rust = hand::Tracker::new(&runtime, assets, limit as usize)?;
         replay(
-            width,
-            height,
+            options,
             &mut reference,
             |image| rust.process(image),
-            compare_hands,
+            HandFrame::from_native,
+            HandFrame::compare,
         )?;
     } else {
         let attention = match mode.as_str() {
@@ -219,37 +262,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         )?;
         replay(
-            width,
-            height,
+            options,
             &mut reference,
             |image| rust.process(image),
-            compare_faces,
+            FaceFrame::from_native,
+            FaceFrame::compare,
         )?;
     }
     Ok(())
 }
 
-/// Records discrete differences and maximum distances between paired outputs.
-#[derive(Default)]
-struct Report {
-    count_differences: usize,
-    detector_differences: usize,
-    handedness_differences: usize,
-    compared: usize,
-    identical_landmarks: usize,
-    coordinate_difference: f32,
-    metadata_difference: f32,
-    palm_diagnostic_difference: f32,
+/// Controls input framing, per-frame output and exit status.
+struct ReplayOptions<'a> {
+    mode: &'a str,
+    width: usize,
+    height: usize,
+    report_file: Option<BufWriter<File>>,
+    report_only: bool,
+}
+
+/// A zero-based frame index and both sets of inference outputs in JSON Lines.
+#[derive(Serialize)]
+struct FrameRecord<'a, S> {
+    frame_index: usize,
+    mode: &'a str,
+    different: bool,
+    differences: &'a Differences,
+    reference: &'a S,
+    candidate: &'a S,
 }
 
 /// Feeds the same frames to both trackers with their state retained throughout the sequence.
-fn replay<T, U>(
-    width: usize,
-    height: usize,
+fn replay<T, U, S: From<U> + Serialize>(
+    options: ReplayOptions<'_>,
     reference: &mut Reference<'_, T>,
     mut run: impl FnMut(&RgbImage<'_>) -> Result<U, String>,
-    compare: impl Fn(&T, U, &mut Report) -> Result<(), String>,
+    capture_reference: impl Fn(&T) -> Result<S, String>,
+    compare: impl Fn(&S, &S) -> Differences,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let ReplayOptions {
+        mode,
+        width,
+        height,
+        mut report_file,
+        report_only,
+    } = options;
     let len = width
         .checked_mul(height)
         .and_then(|pixels| pixels.checked_mul(3))
@@ -258,7 +315,8 @@ fn replay<T, U>(
     let mut frame = vec![0; len];
     let mut reference_times = Vec::new();
     let mut rust_times = Vec::new();
-    let mut report = Report::default();
+    let mut report = Differences::default();
+    let mut frames_with_differences = 0;
     let mut input = io::stdin().lock();
     while input.read(&mut frame[..1])? != 0 {
         input.read_exact(&mut frame[1..])?;
@@ -269,7 +327,29 @@ fn replay<T, U>(
         let start = Instant::now();
         let rust = run(&image)?;
         rust_times.push(start.elapsed());
-        compare(native.get(), rust, &mut report)?;
+        let reference = capture_reference(native.get())?;
+        let candidate = S::from(rust);
+        let differences = compare(&reference, &candidate);
+        let different = differences.different();
+        frames_with_differences += usize::from(different);
+        if let Some(writer) = &mut report_file {
+            serde_json::to_writer(
+                &mut *writer,
+                &FrameRecord {
+                    frame_index: rust_times.len() - 1,
+                    mode,
+                    different,
+                    differences: &differences,
+                    reference: &reference,
+                    candidate: &candidate,
+                },
+            )?;
+            writer.write_all(b"\n")?;
+        }
+        report.accumulate(&differences);
+    }
+    if let Some(writer) = &mut report_file {
+        writer.flush()?;
     }
     println!(
         "{} frames, {} count differences, {} detector differences, {} handedness differences",
@@ -289,6 +369,10 @@ fn replay<T, U>(
         "Max palm diagnostic delta {}",
         report.palm_diagnostic_difference
     );
+    println!(
+        "{frames_with_differences} frames with differences, {} landmark count differences, {} non-finite value pairs",
+        report.landmark_count_differences, report.non_finite_pairs
+    );
     if rust_times.is_empty() {
         return Err("no complete RGB frames".into());
     }
@@ -297,8 +381,8 @@ fn replay<T, U>(
         median_ms(&mut reference_times),
         median_ms(&mut rust_times)
     );
-    if report.count_differences + report.detector_differences + report.handedness_differences > 0 {
-        return Err("tracker decisions differed".into());
+    if report.failed() && !report_only {
+        return Err("tracker comparison failed".into());
     }
     Ok(())
 }
@@ -309,187 +393,4 @@ fn median_ms(times: &mut [Duration]) -> f64 {
     let warm = &mut times[warmup..];
     warm.sort_unstable();
     warm[warm.len() / 2].as_secs_f64() * 1e3
-}
-
-/// Compares face landmarks, presence, next-frame ROI, and whether detection ran.
-fn compare_faces(
-    native: &reference_face::FaceTrackingResultC,
-    rust: face::FrameResult,
-    report: &mut Report,
-) -> Result<(), String> {
-    report.detector_differences +=
-        usize::from((native.face_detector_ran != 0) != rust.face_detector_ran);
-    if native.face_count != rust.faces.len() {
-        report.count_differences += 1;
-        return Ok(());
-    }
-    let native = unsafe { result_slice(native.faces, native.face_count, native)? };
-    for (reference, rust) in native.iter().zip(rust.faces) {
-        if reference.landmark_count != rust.landmarks.len() {
-            return Err("face landmark counts differed".into());
-        }
-        let points =
-            unsafe { result_slice(reference.landmarks, reference.landmark_count, reference)? };
-        let delta = max_delta(
-            points.iter().flat_map(|p| [p.x, p.y, p.z]),
-            rust.landmarks.into_iter().flatten(),
-        )?;
-        let rect = rust.rect_from_landmarks;
-        let native = &reference.rect_from_landmarks;
-        let metadata = max_delta(
-            [
-                reference.presence_score,
-                native.x_center,
-                native.y_center,
-                native.width,
-                native.height,
-                native.rotation,
-            ],
-            [
-                rust.presence_score,
-                rect.center[0],
-                rect.center[1],
-                rect.size[0],
-                rect.size[1],
-                rect.rotation_radians,
-            ],
-        )?;
-        record_pair(report, delta, metadata);
-    }
-    Ok(())
-}
-
-/// Compares ordered hand landmarks, palm count, presence and handedness.
-fn compare_hands(
-    native: &reference_hand::HandTrackingResultC,
-    rust: hand::FrameResult,
-    report: &mut Report,
-) -> Result<(), String> {
-    let count = native.viewport_landmarkss_count;
-    report.detector_differences +=
-        usize::from(native.detection_details_count != rust.palm_detections.len());
-    compare_palm_diagnostics(native, &rust.palm_detections, report)?;
-    if count != rust.hands.len() {
-        report.count_differences += 1;
-        return Ok(());
-    }
-    if [
-        native.object_landmarkss_count,
-        native.classificationss_count,
-        native.hand_presence_scores_count,
-    ] != [count; 3]
-    {
-        return Err("inconsistent array sizes in the hand reference ABI".into());
-    }
-    let viewport = unsafe { result_slice(native.viewport_landmarkss, count, native)? };
-    let object = unsafe { result_slice(native.object_landmarkss, count, native)? };
-    let presence = unsafe { result_slice(native.hand_presence_scores, count, native)? };
-    let handedness = unsafe { result_slice(native.classificationss, count, native)? };
-    for (index, hand) in rust.hands.into_iter().enumerate() {
-        let classification = &handedness[index];
-        let labels = unsafe {
-            result_slice(
-                classification.classification,
-                classification.classification_count,
-                classification,
-            )?
-        };
-        let [label] = labels else {
-            return Err("expected one hand classification".into());
-        };
-        report.handedness_differences +=
-            usize::from(label.index != i32::from(hand.handedness == hand::Handedness::Right));
-        let delta = max_delta(
-            viewport[index]
-                .landmark
-                .iter()
-                .flat_map(|p| [p.x, p.y, p.z])
-                .chain(object[index].landmark.iter().flat_map(|p| [p.x, p.y, p.z])),
-            hand.viewport_landmarks
-                .into_iter()
-                .chain(hand.object_landmarks)
-                .flatten(),
-        )?;
-        let metadata = max_delta(
-            [presence[index], label.score],
-            [hand.presence_score, hand.handedness_score],
-        )?;
-        record_pair(report, delta, metadata);
-    }
-    Ok(())
-}
-
-/// Compares the diagnostic rectangles in the current hand ABI's output layout.
-fn compare_palm_diagnostics(
-    native: &reference_hand::HandTrackingResultC,
-    palms: &[hand::PalmDetection],
-    report: &mut Report,
-) -> Result<(), String> {
-    let Some(last) = palms.last() else {
-        return Ok(());
-    };
-    let native = unsafe {
-        result_slice(
-            native.detection_details,
-            native.detection_details_count,
-            native,
-        )?
-    };
-    for (reference, palm) in native.iter().zip(palms) {
-        if [
-            reference.has_detected,
-            reference.has_oriented,
-            reference.has_expanded,
-        ] != [1; 3]
-        {
-            return Err("the reference ABI omitted a palm rectangle".into());
-        }
-        // The C++ producer copies the last detection's score and pre-expansion boxes into each record.
-        let mut delta = max_delta([reference.palm_detection_score], [last.score])?;
-        for (expected, actual) in [
-            (&reference.detected, last.detected),
-            (&reference.oriented, last.oriented),
-            (&reference.expanded, palm.expanded),
-        ] {
-            delta = delta.max(max_delta(
-                [
-                    expected.x_center,
-                    expected.y_center,
-                    expected.width,
-                    expected.height,
-                    expected.rotation,
-                ],
-                [
-                    actual.center[0],
-                    actual.center[1],
-                    actual.size[0],
-                    actual.size[1],
-                    actual.rotation_radians,
-                ],
-            )?);
-        }
-        report.palm_diagnostic_difference = report.palm_diagnostic_difference.max(delta);
-    }
-    Ok(())
-}
-
-/// Tracks maxima and the count of exactly matching coordinate sets.
-fn record_pair(report: &mut Report, coordinates: f32, metadata: f32) {
-    report.compared += 1;
-    report.identical_landmarks += usize::from(coordinates == 0.0);
-    report.coordinate_difference = report.coordinate_difference.max(coordinates);
-    report.metadata_difference = report.metadata_difference.max(metadata);
-}
-
-/// Rejects non-finite coordinate or score pairs before computing differences.
-fn max_delta(
-    a: impl IntoIterator<Item = f32>,
-    b: impl IntoIterator<Item = f32>,
-) -> Result<f32, String> {
-    a.into_iter().zip(b).try_fold(0.0_f32, |largest, (a, b)| {
-        if !a.is_finite() || !b.is_finite() {
-            return Err("non-finite tracker result".into());
-        }
-        Ok(largest.max((a - b).abs()))
-    })
 }

@@ -60,6 +60,7 @@ mediapipe_analysis/analysis/output/
 # Developer-specific video files
 /sample-video*.avi
 /output_video.mp4
+/parity-videos/
 
 # Rust ignores (specific to rust/ folder)
 rust/target/

@@ -4,20 +4,50 @@ This experiment compares the graph-free C++ face-pose estimator and weighted Pro
 
 ## Run the comparison
 
-From the MediaPipe repository root, set `base_pb` and `attention_pb` to the paths of the recorded 468- and 478-point outputs. Supply the actual dimensions of the recordings. This example uses the 1280×720 liberation clip and the tracker's default 63° vertical field of view.
+Run from the MediaPipe repository root. For a new clip, generate the 468- and
+478-point outputs with the C++ face tracker. Both pose estimators will receive
+the same saved landmarks. Set `bundle_dir` to the staged model root.
+The pose reference uses the tracker's default 63° vertical field of view.
+[Build and stage the models](../../mediapipe/liberated/tflite_runtime/README.md#build-and-test) · [Recording guide](parity-testing-guide.md#record-face-coverage)
 
-```sh
+```bash
 bazel build -c opt --define MEDIAPIPE_DISABLE_GPU=1 --define OPENCV=source \
-  //mediapipe/liberated:face_geometry_parity_reference
+  //mediapipe/liberated:face_geometry_parity_reference \
+  //mediapipe/examples/desktop/face_mesh:face_tracking_no_pipeline_run
 
-corpus="$(mktemp)"
+video=parity-videos/sample-video-two-hands.avi
+mkdir -p parity-videos
+output_dir="$(mktemp -d parity-videos/results.pose.XXXXXX)"
 assets="$PWD/bazel-bin"
+face_tracker="$assets/mediapipe/examples/desktop/face_mesh/face_tracking_no_pipeline_run"
+base_pb="$output_dir/base.pb"
+attention_pb="$output_dir/attention.pb"
+corpus="$output_dir/pose-corpus.txt"
+IFS=x read -r width height < <(
+  ffprobe -v error -select_streams v:0 -show_entries stream=width,height \
+    -of csv=p=0:s=x "$video"
+)
+
+"$face_tracker" --input_video_path="$video" --models_root="$bundle_dir" \
+  --output_data_path="$base_pb"
+"$face_tracker" --input_video_path="$video" --models_root="$bundle_dir" \
+  --refine_landmarks --output_data_path="$attention_pb"
+
 metadata="$assets/mediapipe/tasks/cc/vision/face_geometry/data/geometry_pipeline_metadata_landmarks.binarypb"
 taskset -c 0 "$assets/mediapipe/liberated/face_geometry_parity_reference" \
-  "$assets" "$corpus" 1280 720 "$base_pb" "$attention_pb"
+  "$assets" "$corpus" "$width" "$height" "$base_pb" "$attention_pb"
 taskset -c 0 cargo run --locked --release --example face_geometry_parity -- \
-  "$metadata" "$corpus"
+  "$metadata" "$corpus" --report "$output_dir/poses.jsonl"
 ```
+
+The optional report writes one JSON object per pose or fit case with both
+outcomes, column-major matrices when present, numerical errors, and any parity
+failure. Recorded cases use the name `recording-<input>-<frame>-<face>`, with
+zero-based indices. The input order above is Base, then Attention. Keep the
+corpus and metadata to compare future implementations on the same landmarks.
+Use `jq -c 'select(.failure != null)' "$output_dir/poses.jsonl"` to list failures.
+The comparison writes the entire report before returning a parity failure.
+[Saved parity reports](parity-testing-guide.md#recorded-parity-reports)
 
 The Rust build uses the vendored `protoc` to generate types for the metadata schema. The parity executable and Core's face tracker use the same estimator from `nui-mediapipe`. The reference runner writes the input landmarks and expected C++ results to the corpus. It adds mirrored, portrait, compact, near-cutoff and invalid-frame pose cases, plus synthetic similarity fits.
 

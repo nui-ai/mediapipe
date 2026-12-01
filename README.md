@@ -52,7 +52,7 @@ Three comparisons checked the port and the change to the native build.
 1. **Trackers.** The initial release replay sent the same RGB frames to the
    C++ and Rust trackers. All 914 frames matched in the hand, base face, and
    Attention face runs for the compared landmarks, scores, and regions.
-   [Tracking replay and timings](rust/mediapipe_tracking/README.md#replay-the-liberation-recording)
+   [Parity testing guide](rust/mediapipe_tracking/parity-testing-guide.md) · [Initial timings](rust/mediapipe_tracking/README.md#earlier-replay-results)
 2. **Face pose.** The Rust estimator and the C++ estimator received the same
    recorded landmarks. Across three recordings, 8,240 accepted poses passed
    the comparison tolerances for rotation, scale, and translation.
