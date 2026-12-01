@@ -15,7 +15,7 @@ native bridge registers those kernels with TFLite and creates the XNNPACK
 delegate using the TFLite headers from the same build. Building them together
 gives Rust callers one shared library with the TFLite C API and the MediaPipe
 entry points they need. A stock upstream TFLite binary lacks those MediaPipe
-entry points and patched parsers. [Bridge](../tflite_bridge.cc) · [TensorFlow patch](../../../third_party/org_tensorflow_custom_ops.diff)
+entry points and patched parsers. [Bridge](tflite_bridge.cc) · [TensorFlow patch](../third_party/org_tensorflow_custom_ops.diff)
 
 TensorFlow Lite and XNNPACK both affect model outputs and inference speed. The
 CMake build uses the TensorFlow, XNNPACK, cpuinfo, and pthreadpool revisions
@@ -37,15 +37,18 @@ from this build for the target platform.
 
 ## Build and test
 
-Run from the MediaPipe checkout. The Linux build uses CMake 3.24 or later, Ninja, a C++17 compiler, Git, patch, and Python 3. The first configure downloads the native dependencies. The Rust checker is an example in the [tracking crate](../../../rust/mediapipe_tracking/README.md).
+Run from the MediaPipe checkout. The Linux build uses CMake 3.24 or later,
+Ninja, a C++17 compiler, Git, patch, and Python 3. The first configure
+downloads the native dependencies. Configure a new build directory when
+moving from the former CMake source location. [Tracking crate](../docs/usage.md)
 
 ```sh
-build_dir=/tmp/nui-tflite-build
+build_dir=/tmp/nui-tflite-native-build
 bundle_dir=/tmp/nui-tflite-bundle
-cmake -S mediapipe/liberated/tflite_runtime -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake -S native -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build "$build_dir" --target nui_tflite --parallel 8
 cmake --install "$build_dir" --prefix "$bundle_dir"
-cmake -DNUI_MODEL_ROOT="$bundle_dir" -P mediapipe/liberated/tflite_runtime/stage_models.cmake
+cmake -DNUI_MODEL_ROOT="$bundle_dir" -P native/stage_models.cmake
 cargo run --locked --release --example tflite-runtime-check -- \
   "$bundle_dir/lib/libnui_tflite.so" "$bundle_dir"
 ```
@@ -54,8 +57,9 @@ The Rust checker loads the shared library, resolves the tracking runtime's C
 entry points, and invokes all five models with XNNPACK. It checks output tensor
 lengths, finite values, and repeatability. For Attention it registers the three
 custom operators before creating the interpreter. Cargo's `bundled-runtime`
-feature also stages the face pose metadata generated from the canonical mesh.
+feature also stages the face pose metadata generated from the assets in
+`assets/face_geometry/`. It places the binary in the bundle path used by Core.
 
 The CMake install and Cargo's `bundled-runtime` build also stage `licenses/`
 with the OpenCV attribution, native license texts, and corresponding Eigen
-source. [License inventory and packaging handoff](LICENSES.md) · [OpenCV attribution](../../../third_party/licenses/opencv-4.10.0/README.md)
+source. [License inventory and packaging handoff](LICENSES.md) · [OpenCV attribution](../third_party/licenses/opencv-4.10.0/README.md)

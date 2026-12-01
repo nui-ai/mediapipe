@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "mediapipe/util/tflite/operations/landmarks_to_transform_matrix.h"
+#include "landmarks_to_transform_matrix.h"
 
 #include <vector>
 

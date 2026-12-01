@@ -3,11 +3,7 @@ name = "nui-mediapipe"
 version = "0.1.0"
 edition = "2024"
 publish = false
-build = "rust/mediapipe_tracking/build.rs"
 links = "nui_tflite"
-
-[lib]
-path = "rust/mediapipe_tracking/src/lib.rs"
 
 [features]
 bundled-runtime = []
@@ -20,7 +16,3 @@ prost = "0.14.4"
 [build-dependencies]
 prost-build = "0.14.4"
 protoc-bin-vendored = "3"
-
-[[example]]
-name = "tflite-runtime-check"
-path = "rust/mediapipe_tracking/examples/tflite_runtime_check.rs"

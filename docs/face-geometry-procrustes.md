@@ -6,7 +6,7 @@ accepted face-landmark result.
 It focuses on the dependency between relative neural-network depth, perspective
 unprojection, scale estimation, and the final face pose. The broader coordinate
 and model semantics are documented in
-[`FACE_LANDMARK_GEOMETRY.md`](../FACE_LANDMARK_GEOMETRY.md).
+[Face landmark coordinates and pose](face-landmark-geometry.md).
 
 ## The problem being bootstrapped
 
@@ -288,9 +288,9 @@ returns no pose. Invalid inputs or a failed fit return an error.
 
 ## Implementation map
 
-- [`geometry.rs`](../rust/mediapipe_tracking/src/geometry.rs) performs
+- [`geometry.rs`](../src/geometry.rs) performs
   near-plane projection, the two scale-estimation fits, and the final pose
   fit. Its weighted solver uses nalgebra for singular value decomposition.
-- [`geometry_pipeline_metadata_landmarks.pbtxt`](../mediapipe/tasks/cc/vision/face_geometry/data/geometry_pipeline_metadata_landmarks.pbtxt)
+- [`geometry_pipeline_metadata_landmarks.pbtxt`](../assets/face_geometry/geometry_pipeline_metadata_landmarks.pbtxt)
   identifies the 33 fitting landmarks and their weights and carries the
   canonical mesh data in its text representation.

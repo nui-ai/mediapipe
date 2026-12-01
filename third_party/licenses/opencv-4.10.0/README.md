@@ -1,6 +1,6 @@
 # OpenCV-derived Rust image preprocessing
 
-The rotated crop code in `rust/mediapipe_tracking/src/preprocess.rs` adapts the
+The rotated crop code in `src/preprocess.rs` adapts the
 following OpenCV 4.10.0 routines for borrowed RGB8 images and float model
 tensors. The port preserves the arithmetic and rounding behavior used in the
 MediaPipe reference tracker.

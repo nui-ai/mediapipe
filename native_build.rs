@@ -4,11 +4,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{GEOMETRY, METADATA_FILE};
+use super::METADATA_FILE;
 
-// See mediapipe/liberated/tflite_runtime/README.md#why-we-build-the-pinned-runtime-from-source.
-const RUNTIME_PROJECT: &str = "mediapipe/liberated/tflite_runtime";
+// See native/README.md#why-we-build-the-pinned-runtime-from-source.
+const RUNTIME_PROJECT: &str = "native";
 const LIBRARY: &str = "libnui_tflite.so";
+// Core loads this relative path from the installed bundle.
+const POSE_ASSET: &str =
+    "mediapipe/tasks/cc/vision/face_geometry/data/geometry_pipeline_metadata_landmarks.binarypb";
 
 /// Builds the shared runtime and stages the files required by linked tracker applications.
 pub(super) fn build(root: &Path, output: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -18,9 +21,6 @@ pub(super) fn build(root: &Path, output: &Path) -> Result<(), Box<dyn std::error
     }
     for input in [
         RUNTIME_PROJECT,
-        "mediapipe/liberated/tflite_bridge.cc",
-        "mediapipe/examples/desktop/nui_mediapipe_source_provenance.h",
-        "mediapipe/util/tflite/operations",
         "mediapipe/modules/palm_detection/palm_detection_full.tflite",
         "mediapipe/modules/hand_landmark/hand_landmark_full.tflite",
         "third_party/org_tensorflow_custom_ops.diff",
@@ -32,7 +32,8 @@ pub(super) fn build(root: &Path, output: &Path) -> Result<(), Box<dyn std::error
     watch_git_revision(root);
 
     let project = root.join(RUNTIME_PROJECT);
-    let build = output.join("native-build");
+    // Older native-build caches are tied to the previous CMake source directory.
+    let build = output.join("tflite-build");
     let bundle = output.join("tracking_bundle");
     run(
         "configure the tracking runtime",
@@ -71,12 +72,7 @@ pub(super) fn build(root: &Path, output: &Path) -> Result<(), Box<dyn std::error
 
     let lib_dir = bundle.join("lib");
     stage_file(&build.join(LIBRARY), &lib_dir.join(LIBRARY))?;
-    stage_file(
-        &output.join(METADATA_FILE),
-        &bundle
-            .join(GEOMETRY)
-            .join("data/geometry_pipeline_metadata_landmarks.binarypb"),
-    )?;
+    stage_file(&output.join(METADATA_FILE), &bundle.join(POSE_ASSET))?;
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=dylib=nui_tflite");
     println!(

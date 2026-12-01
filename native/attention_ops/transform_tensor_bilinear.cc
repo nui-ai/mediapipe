@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "mediapipe/util/tflite/operations/transform_tensor_bilinear.h"
+#include "transform_tensor_bilinear.h"
 
 #include "tensorflow/lite/delegates/gpu/common/mediapipe/transform_tensor_bilinear.h"
 #include "tensorflow/lite/delegates/gpu/common/types.h"

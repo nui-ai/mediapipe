@@ -29,7 +29,7 @@ metadata carry their MediaPipe copyright headers in the source tree.
 
 ## OpenCV routines ported to Rust
 
-The crop in `rust/mediapipe_tracking/src/preprocess.rs` adapts the OpenCV 4.10.0
+The crop in `src/preprocess.rs` adapts the OpenCV 4.10.0
 implementations of rotated rectangle corners, perspective transformation and
 sampling, and the LU solve used to fit a homography. The Rust implementation
 preserves arithmetic and rounding choices needed for tracking parity. The

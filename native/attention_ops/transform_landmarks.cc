@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "mediapipe/util/tflite/operations/transform_landmarks.h"
+#include "transform_landmarks.h"
 
 #include "tensorflow/lite/delegates/gpu/common/mediapipe/transform_landmarks.h"
 #include "tensorflow/lite/delegates/gpu/common/types.h"

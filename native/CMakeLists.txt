@@ -4,7 +4,7 @@ project(nui_tflite_runtime LANGUAGES C CXX)
 # See README.md#why-we-build-the-pinned-runtime-from-source for the dependency rationale.
 include(FetchContent)
 
-get_filename_component(MEDIAPIPE_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+get_filename_component(MEDIAPIPE_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 set(TENSORFLOW_SOURCE_DIR "" CACHE PATH "TensorFlow checkout with the MediaPipe custom-op patch applied")
 if(NOT TENSORFLOW_SOURCE_DIR)
   find_program(PATCH_EXECUTABLE patch REQUIRED)
@@ -59,19 +59,18 @@ set(TFLITE_ENABLE_XNNPACK ON)
 set(TFLITE_ENABLE_NNAPI OFF)
 add_subdirectory("${TENSORFLOW_SOURCE_DIR}/tensorflow/lite/c" tensorflow-lite-c EXCLUDE_FROM_ALL)
 
-set(attention_ops "${MEDIAPIPE_SOURCE_DIR}/mediapipe/util/tflite/operations")
 set(attention_attributes "${TENSORFLOW_SOURCE_DIR}/tensorflow/lite/delegates/gpu/common/mediapipe")
 add_library(nui_tflite SHARED
-  "${MEDIAPIPE_SOURCE_DIR}/mediapipe/liberated/tflite_bridge.cc"
-  "${attention_ops}/landmarks_to_transform_matrix.cc"
-  "${attention_ops}/transform_landmarks.cc"
-  "${attention_ops}/transform_tensor_bilinear.cc"
+  tflite_bridge.cc
+  attention_ops/landmarks_to_transform_matrix.cc
+  attention_ops/transform_landmarks.cc
+  attention_ops/transform_tensor_bilinear.cc
   "${attention_attributes}/landmarks_to_transform_matrix.cc"
   "${attention_attributes}/transform_landmarks.cc"
   "${attention_attributes}/transform_tensor_bilinear.cc"
 )
 target_compile_features(nui_tflite PRIVATE cxx_std_17)
-target_include_directories(nui_tflite PRIVATE "${MEDIAPIPE_SOURCE_DIR}" "${nui_fp16_SOURCE_DIR}/include")
+target_include_directories(nui_tflite PRIVATE "${nui_fp16_SOURCE_DIR}/include")
 target_link_libraries(nui_tflite PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,tensorflowlite_c>")
 
 # The patched TensorFlow files contain both CPU attribute parsing and GPU graph parsing.

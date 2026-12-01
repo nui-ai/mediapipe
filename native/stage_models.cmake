@@ -4,7 +4,7 @@ if(NOT DEFINED NUI_MODEL_ROOT OR NUI_MODEL_ROOT STREQUAL "")
   message(FATAL_ERROR "Pass -DNUI_MODEL_ROOT=<directory> to choose the model asset root.")
 endif()
 
-get_filename_component(source "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+get_filename_component(source "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 set(modules "${NUI_MODEL_ROOT}/mediapipe/modules")
 
 foreach(model IN ITEMS palm_detection/palm_detection_full.tflite hand_landmark/hand_landmark_full.tflite)

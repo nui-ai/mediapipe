@@ -4,7 +4,7 @@ The Rust face tracker takes an RGB8 frame and returns a `face::FrameResult`.
 Each accepted face contains its landmarks, global presence score, and the
 region predicted for the next frame. The frame result also indicates whether
 the detector ran. Core can compute pose separately from an accepted face.
-[Tracker implementation](rust/mediapipe_tracking/src/face.rs)
+[Tracker implementation](../src/face.rs)
 
 A region of interest (ROI) is a rotated rectangle in normalized image
 coordinates. It describes where to crop one face candidate for the landmark
@@ -40,7 +40,7 @@ that rectangle.
    `Face::rect_from_landmarks`. When reuse is enabled, the tracker retains it
    for the next frame.
 
-[Region operations](rust/mediapipe_tracking/src/roi.rs) · [Landmark decoding](rust/mediapipe_tracking/src/face_landmarks.rs)
+[Region operations](../src/roi.rs) · [Landmark decoding](../src/face_landmarks.rs)
 
 ## How presence affects tracking
 
@@ -70,4 +70,4 @@ frame dimensions, and the virtual camera's vertical field of view. The
 estimator uses the 468 mesh points in either mode and returns the fitted
 canonical-to-runtime pose. If the landmark cloud is too compact for a stable
 fit, the estimator returns no pose. Core can keep the accepted landmarks
-in that case. [Coordinate and pose semantics](FACE_LANDMARK_GEOMETRY.md)
+in that case. [Coordinate and pose semantics](face-landmark-geometry.md)

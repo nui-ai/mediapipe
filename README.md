@@ -56,7 +56,7 @@ Three comparisons checked the port and the change to the native build.
    C++ and Rust trackers. All 914 frames matched in the hand, base face, and
    Attention face runs for the compared landmarks, scores, and regions.
    The later 4,288-frame Gesture Studio clip matched in both face modes.
-   [Initial timings](rust/mediapipe_tracking/README.md#earlier-replay-results)
+   [Initial timings](docs/usage.md#earlier-replay-results)
 2. **Face pose.** The Rust estimator and the C++ estimator received the same
    recorded landmarks. Across three recordings, 8,240 accepted poses passed
    the comparison tolerances for rotation, scale, and translation.
@@ -67,7 +67,7 @@ Three comparisons checked the port and the change to the native build.
    sources together with the Attention operators and their registration bridge.
    The CMake and Bazel libraries produced bit-for-bit identical outputs on the
    verifier inputs for all five models and on a captured Attention input.
-   [TensorFlow Lite build and verification](mediapipe/liberated/tflite_runtime/README.md)
+   [TensorFlow Lite build and verification](native/README.md)
 
 Commit `fd4ea5ff3630a1bbbe9b92e44d115f018ff24490` is the last revision with
 the C++–Rust parity executables, the replay guide, and the report index. Read
@@ -78,7 +78,7 @@ git show fd4ea5ff3:rust/mediapipe_tracking/parity-testing-guide.md
 ```
 
 The original parity recordings and reports are local files under the ignored
-`parity-videos/` directory. The [recording guide](rust/mediapipe_tracking/recording-test-clips.md)
+`parity-videos/` directory. The [recording guide](docs/recording-test-clips.md)
 describes how to capture new inputs for tracker testing.
 
 ## Build the Rust crate
@@ -92,10 +92,10 @@ cargo build --locked --release --features bundled-runtime
 
 Cargo invokes CMake and Ninja to compile `libnui_tflite.so` and prepares the
 model files used by the hand and face trackers. The crate also accepts a
-caller-provided library and model directory. [Native build prerequisites](mediapipe/liberated/tflite_runtime/README.md#build-and-test) · [Using `nui-mediapipe` from another crate](rust/mediapipe_tracking/README.md#use-from-another-crate)
+caller-provided library and model directory. [Native build prerequisites](native/README.md#build-and-test) · [Using `nui-mediapipe` from another crate](docs/usage.md#use-from-another-crate)
 
 ## Tracking and geometry
 
-- [Face detection, landmark inference, and region reuse](FACE_INFERENCE_WATERFALL.md)
-- [Face landmark coordinates and pose](FACE_LANDMARK_GEOMETRY.md)
-- [Native runtime licenses and redistribution](mediapipe/liberated/tflite_runtime/LICENSES.md)
+- [Face detection, landmark inference, and region reuse](docs/face-tracking.md)
+- [Face landmark coordinates and pose](docs/face-landmark-geometry.md)
+- [Native runtime licenses and redistribution](native/LICENSES.md)

@@ -16,7 +16,7 @@ syntax = "proto2";
 
 package hand_tracking_mp_lean.tasks.vision.face_geometry.proto;
 
-import "mediapipe/tasks/cc/vision/face_geometry/proto/mesh_3d.proto";
+import "mesh_3d.proto";
 
 option java_package = "com.google.hand_tracking_mp_lean.tasks.vision.facegeometry.proto";
 option java_outer_classname = "GeometryPipelineMetadataProto";

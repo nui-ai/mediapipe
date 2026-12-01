@@ -1,9 +1,9 @@
 #include <cstdint>
 
-#include "mediapipe/examples/desktop/nui_mediapipe_source_provenance.h"
-#include "mediapipe/util/tflite/operations/landmarks_to_transform_matrix.h"
-#include "mediapipe/util/tflite/operations/transform_landmarks.h"
-#include "mediapipe/util/tflite/operations/transform_tensor_bilinear.h"
+#include "attention_ops/landmarks_to_transform_matrix.h"
+#include "attention_ops/transform_landmarks.h"
+#include "attention_ops/transform_tensor_bilinear.h"
+#include "source_provenance.h"
 #include "tensorflow/lite/c/c_api_experimental.h"
 #include "tensorflow/lite/delegates/xnnpack/xnnpack_delegate.h"
 

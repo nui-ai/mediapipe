@@ -163,7 +163,9 @@ The reconstruction proceeds as follows:
 
 The Procrustes fit minimizes the weighted squared distances between corresponding canonical and runtime points under one uniform scale, one proper rotation, and one translation. Internally, square-root weights turn that objective into ordinary matrix least squares. Weighted centering removes translation, a singular-value decomposition of the cross-covariance supplies the best rotation without reflection, scalar projection supplies scale, and the weighted mean residual supplies translation.
 
-[`specs/FACE_GEOMETRY_PROCRUSTES_BOOTSTRAP.md`](specs/FACE_GEOMETRY_PROCRUSTES_BOOTSTRAP.md) explains why this conversion invokes the complete weighted Procrustes solver three times, why the first two invocations retain only scale, and how those scales bootstrap the perspective reconstruction used by the final pose fit.
+The [Procrustes derivation](face-geometry-procrustes.md) explains why this
+conversion invokes the complete weighted solver three times and how the
+two scale estimates bootstrap the perspective reconstruction.
 
 The Rust estimator returns the fitted transform. The reconstructed metric
 landmarks are intermediate values used to obtain that transform.
@@ -214,7 +216,7 @@ a model.
 
 `face::Tracker::process` returns the accepted faces and whether detection ran.
 Each `face::Face` contains landmarks, a face-wide presence score, and its
-predicted tracking rectangle. The [inference walkthrough](FACE_INFERENCE_WATERFALL.md)
+predicted tracking rectangle. The [inference walkthrough](face-tracking.md)
 describes how those rectangles are reused.
 
 Use `geometry::FaceGeometry::canonical()` for the canonical mesh embedded in
@@ -226,10 +228,10 @@ failed fit.
 
 ## Sources
 
-- [Rust landmark decoding and Attention refinement](rust/mediapipe_tracking/src/face_landmarks.rs)
-- [Viewport projection](rust/mediapipe_tracking/src/roi.rs)
-- [Rust pose estimator and weighted fit](rust/mediapipe_tracking/src/geometry.rs)
-- [Canonical mesh and landmark weights](mediapipe/tasks/cc/vision/face_geometry/data/geometry_pipeline_metadata_landmarks.pbtxt)
+- [Rust landmark decoding and Attention refinement](../src/face_landmarks.rs)
+- [Viewport projection](../src/roi.rs)
+- [Rust pose estimator and weighted fit](../src/geometry.rs)
+- [Canonical mesh and landmark weights](../assets/face_geometry/geometry_pipeline_metadata_landmarks.pbtxt)
 - [Real-time Facial Surface Geometry from Monocular Video on Mobile GPUs](https://research.google/pubs/real-time-facial-surface-geometry-from-monocular-video-on-mobile-gpus/)
 - [Attention Mesh](https://arxiv.org/abs/2006.10962)
 - [MediaPipe Iris and depth estimation](https://research.google/blog/mediapipe-iris-real-time-iris-tracking-depth-estimation/)
