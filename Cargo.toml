@@ -21,23 +21,6 @@ prost = "0.14.4"
 prost-build = "0.14.4"
 protoc-bin-vendored = "3"
 
-[dev-dependencies]
-libc = "0.2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-
 [[example]]
 name = "tflite-runtime-check"
 path = "rust/mediapipe_tracking/examples/tflite_runtime_check.rs"
-
-[[example]]
-name = "sequence_parity"
-path = "rust/mediapipe_tracking/examples/sequence_parity.rs"
-
-[[example]]
-name = "attention_parity"
-path = "rust/mediapipe_tracking/examples/attention_parity.rs"
-
-[[example]]
-name = "face_geometry_parity"
-path = "rust/mediapipe_tracking/examples/face_geometry_parity.rs"

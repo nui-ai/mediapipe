@@ -51,16 +51,13 @@ fn track_frame(
 }
 ```
 
-## Parity testing
+## Tracker test recordings
 
-The [parity testing guide](parity-testing-guide.md) covers face and hand
-recordings, tracking and pose replay against C++, and per-frame reports.
+The [recording guide](recording-test-clips.md) gives separate face and hand
+coverage checklists. The [repository README](../../README.md#rustification-process-overview)
+identifies the historical revision with the C++–Rust comparison tools.
 
 ### Earlier replay results
-
-The [face geometry parity example](face-geometry-parity.md) compares pose output
-from recorded landmarks. The `attention_parity` example compares an Attention
-tensor with the output tensors captured by the C++ reference.
 
 In the initial release replay with the Bazel-built TFLite runtime, all 914 frames
 matched for counts and detector decisions. Every compared landmark, score, and

@@ -6,8 +6,6 @@ It also estimates head pose from face landmarks. Core's `mediapipe-rustification
 branch uses it as a Cargo dependency. [Core integration](https://github.com/nui-ai/core/tree/mediapipe-rustification)
 
 This work builds on the C++ liberation of MediaPipe's hand tracking pipeline.
-The C++ implementations and the tools used to compare them remain available as
-references for the Rust implementation.
 
 # Liberation Process Overview
 
@@ -52,16 +50,29 @@ Three comparisons checked the port and the change to the native build.
 1. **Trackers.** The initial release replay sent the same RGB frames to the
    C++ and Rust trackers. All 914 frames matched in the hand, base face, and
    Attention face runs for the compared landmarks, scores, and regions.
-   [Parity testing guide](rust/mediapipe_tracking/parity-testing-guide.md) · [Initial timings](rust/mediapipe_tracking/README.md#earlier-replay-results)
+   The later 4,288-frame Gesture Studio clip matched in both face modes.
+   [Initial timings](rust/mediapipe_tracking/README.md#earlier-replay-results)
 2. **Face pose.** The Rust estimator and the C++ estimator received the same
    recorded landmarks. Across three recordings, 8,240 accepted poses passed
    the comparison tolerances for rotation, scale, and translation.
-   [Face geometry parity](rust/mediapipe_tracking/face-geometry-parity.md)
+   On the later Gesture Studio clip, 6,928 of 6,929 pose comparisons passed.
+   Attention frame 4173 differed by 0.01119° against the 0.01° rotation
+   tolerance.
 3. **Model inference.** CMake built the pinned TensorFlow Lite and XNNPACK
    sources together with the Attention operators and their registration bridge.
    The CMake and Bazel libraries produced bit-for-bit identical outputs on the
    verifier inputs for all five models and on a captured Attention input.
    [TensorFlow Lite build and verification](mediapipe/liberated/tflite_runtime/README.md)
+
+Commit `fd4ea5ff3630a1bbbe9b92e44d115f018ff24490` is the last revision with
+the C++–Rust parity executables, the replay guide, and the report index. Read
+the archived guide from this checkout with:
+
+```sh
+git show fd4ea5ff3:rust/mediapipe_tracking/parity-testing-guide.md
+```
+
+[Recording inputs for tracker testing](rust/mediapipe_tracking/recording-test-clips.md)
 
 ## Build the Rust crate
 

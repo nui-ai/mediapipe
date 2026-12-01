@@ -52,56 +52,28 @@ const CASES: [Case; 5] = [
     },
 ];
 
-/// Verifies one candidate artifact, with an optional second library and captured Attention input.
+/// Verifies the supplied runtime with all five staged tracking models.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [library, assets, optional @ ..] = args.as_slice() else {
-        return Err(usage().into());
+    let [library, assets] = args.as_slice() else {
+        return Err("usage: tflite-runtime-check <library.so> <asset-root>".into());
     };
-    if optional.len() > 2 {
-        return Err(usage().into());
-    }
 
     // The paths identify trusted build artifacts supplied by the caller.
-    let candidate = unsafe { Runtime::load(Path::new(library))? };
-    describe("Candidate", &candidate);
-    let reference = optional
-        .first()
-        .map(|library| unsafe { Runtime::load(Path::new(library)) })
-        .transpose()?;
-    if let Some(runtime) = &reference {
-        describe("Reference", runtime);
-    }
+    let runtime = unsafe { Runtime::load(Path::new(library))? };
+    let info = runtime.provenance();
+    println!(
+        "TFLite {} | MediaPipe {} | dirty {:?} | built by Core {}",
+        info.tflite_version, info.source_commit, info.source_dirty, info.built_by_core_build_rs
+    );
 
     for case in &CASES {
         let model_path = Path::new(assets).join("mediapipe/modules").join(case.file);
         let input = synthetic_input(case);
-        let mut model = candidate.open(&model_path, 1, case.attention)?;
-        let mut reference_model = reference
-            .as_ref()
-            .map(|runtime| runtime.open(&model_path, 1, case.attention))
-            .transpose()?;
-        check_case(case, &input, &mut model, reference_model.as_mut())
-            .map_err(|error| format!("{}: {error}", case.name))?;
-        if let (true, Some(path)) = (case.attention, optional.get(1)) {
-            let captured = read_floats(Path::new(path))?;
-            println!("Replaying captured Attention input");
-            check_case(case, &captured, &mut model, reference_model.as_mut())?;
-        }
+        let mut model = runtime.open(&model_path, 1, case.attention)?;
+        check_case(case, &input, &mut model).map_err(|error| format!("{}: {error}", case.name))?;
     }
     Ok(())
-}
-
-fn usage() -> &'static str {
-    "usage: tflite-runtime-check <library.so> <asset-root> [<reference.so> [<attention-input.f32>]]"
-}
-
-fn describe(label: &str, runtime: &Runtime) {
-    let info = runtime.provenance();
-    println!(
-        "{label} TFLite {} | MediaPipe {} | dirty {:?} | built by Core {}",
-        info.tflite_version, info.source_commit, info.source_dirty, info.built_by_core_build_rs
-    );
 }
 
 /// Creates a deterministic RGB tensor in the model's input range.
@@ -113,42 +85,19 @@ fn synthetic_input(case: &Case) -> Vec<f32> {
         .collect()
 }
 
-/// Reads a captured little-endian float32 input tensor.
-fn read_floats(path: &Path) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
-    let bytes = std::fs::read(path)?;
-    let (values, suffix) = bytes.as_chunks::<4>();
-    if !suffix.is_empty() {
-        return Err("incomplete float32 input value".into());
-    }
-    Ok(values.iter().copied().map(f32::from_le_bytes).collect())
-}
-
-/// Checks repeated invocation and, when supplied, compares the same input across two builds.
-fn check_case(
-    case: &Case,
-    input: &[f32],
-    candidate: &mut Model,
-    reference: Option<&mut Model>,
-) -> Result<(), String> {
-    let first = candidate.invoke(input)?;
+/// Checks the tensor layout, repeatability, and invocation time for one model.
+fn check_case(case: &Case, input: &[f32], model: &mut Model) -> Result<(), String> {
+    let first = model.invoke(input)?;
     validate(case, &first)?;
-    let second = candidate.invoke(input)?;
+    let second = model.invoke(input)?;
     if first != second {
         return Err("repeated invocation changed the output".into());
     }
-    print!("{}: {} finite tensors", case.name, first.len());
-    if let Some(reference) = reference {
-        let expected = reference.invoke(input)?;
-        validate(case, &expected)?;
-        compare(&first, &expected)?;
-        print!(
-            ", reference median {:.3} ms",
-            median(reference, input)?.as_secs_f64() * 1000.0
-        );
-    }
     println!(
-        ", candidate median {:.3} ms",
-        median(candidate, input)?.as_secs_f64() * 1000.0
+        "{}: {} finite tensors, median {:.3} ms",
+        case.name,
+        first.len(),
+        median(model, input)?.as_secs_f64() * 1000.0
     );
     Ok(())
 }
@@ -165,26 +114,6 @@ fn validate(case: &Case, output: &[Vec<f32>]) -> Result<(), String> {
     if output.iter().flatten().any(|value| !value.is_finite()) {
         return Err("output contains non-finite values".into());
     }
-    Ok(())
-}
-
-/// Compares float values and reports both the numerical delta and exact equality.
-fn compare(actual: &[Vec<f32>], expected: &[Vec<f32>]) -> Result<(), String> {
-    let mut max_delta = 0.0_f32;
-    let mut different_bits = 0;
-    let mut outside_tolerance = 0;
-    for (a, b) in actual.iter().flatten().zip(expected.iter().flatten()) {
-        let delta = (a - b).abs();
-        max_delta = max_delta.max(delta);
-        different_bits += usize::from(a.to_bits() != b.to_bits());
-        outside_tolerance += usize::from(delta > 1e-5 + 1e-5 * b.abs());
-    }
-    if outside_tolerance != 0 {
-        return Err(format!(
-            "{outside_tolerance} output values differ beyond tolerance (max delta {max_delta:.8e})"
-        ));
-    }
-    print!(", max delta {max_delta:.8e}, {different_bits} different float encodings");
     Ok(())
 }
 

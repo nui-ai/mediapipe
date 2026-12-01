@@ -27,11 +27,11 @@ selects the remaining dependencies, including Abseil, Eigen, and FlatBuffers.
 These choices keep a clean build from picking up a newer upstream release
 silently. CMake verifies the checksums of the archives declared here. [MediaPipe WORKSPACE](../../../WORKSPACE) · [CMake source pins](CMakeLists.txt)
 
-With these pins, the CMake build matched the Bazel runtime bit for bit on the
-verifier inputs for all five models and on a captured Attention input. When
-evaluating a dependency update, use the comparison below to check model outputs
-and invocation time. A prebuilt bundle can give consumers the same runtime by
-packaging the verified library and models from this build for the target platform.
+With these pins, the CMake build matched the historical Bazel runtime bit for
+bit on test inputs for all five models and on a captured Attention input.
+Commit `fd4ea5ff3` contains that two-runtime verifier. A prebuilt bundle can
+give consumers the same runtime by packaging the verified library and models
+from this build for the target platform.
 
 ## Build and test
 
@@ -53,14 +53,3 @@ The Rust checker loads the shared library, resolves the tracking runtime's C ent
 The CMake install and Cargo's `bundled-runtime` build also stage `licenses/`
 with the OpenCV attribution, native license texts, and corresponding Eigen
 source. [License inventory and packaging handoff](LICENSES.md) · [OpenCV attribution](../../../third_party/licenses/opencv-4.10.0/README.md)
-
-## Compare with a reference
-
-Pass a previously built runtime as a third argument. The optional fourth argument is a captured little-endian float32 Attention input tensor with shape `[1, 192, 192, 3]`.
-
-```sh
-taskset -c 0 cargo run --locked --release --example tflite-runtime-check -- \
-  "$bundle_dir/lib/libnui_tflite.so" "$bundle_dir" "$reference_library" "$attention_tensor"
-```
-
-The checker compares outputs for the same input and fails if any value differs by more than `1e-5 + 1e-5 × abs(reference)`. It reports the count of different float encodings and warmed median invocation time, including the tensor copies. The checker can run with just the installed bundle.

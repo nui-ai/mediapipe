@@ -134,24 +134,6 @@ cc_test(
     ],
 )
 
-cc_binary(
-    name = "face_geometry_parity_reference",
-    srcs = ["face_geometry_parity_reference.cc"],
-    data = [
-        "//mediapipe/tasks/cc/vision/face_geometry/data:geometry_pipeline_metadata_landmarks",
-    ],
-    deps = [
-        ":face_geometry_estimator",
-        "//mediapipe/examples/desktop:face_tracking_output_cc_proto",
-        "//mediapipe/framework/formats:landmark_cc_proto",
-        "//mediapipe/tasks/cc/vision/face_geometry/libs:geometry_pipeline_metadata_loader",
-        "//mediapipe/tasks/cc/vision/face_geometry/libs:procrustes_solver",
-        "//mediapipe/tasks/cc/vision/face_geometry/proto:geometry_pipeline_metadata_cc_proto",
-        "@com_google_protobuf//:protobuf",
-        "@eigen//:eigen3",
-    ],
-)
-
 # Shared CPU inference runtime and model assets for the Rust trackers.
 cc_binary(
     name = "libnui_tflite.so",
