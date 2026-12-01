@@ -35,6 +35,15 @@ Commit `fd4ea5ff3` contains that two-runtime verifier. A prebuilt bundle can
 give consumers the same runtime by packaging the verified library and models
 from this build for the target platform.
 
+## Backup for pinned native build inputs
+
+The [MediaPipe native sources archive](https://github.com/nui-ai/mediapipe-native-sources)
+backs up the exact TensorFlow Lite and XNNPACK revisions pinned by this CMake
+build, their transitive sources, and the downloaded face models. It keeps the
+original download bytes for checksum verification if upstream changes or
+removes a file. Use the archive capture that matches the native build inputs
+for your MediaPipe revision. The archive documents how to rebuild offline.
+
 ## Build and test
 
 Run from the MediaPipe checkout. The Linux build uses CMake 3.24 or later,

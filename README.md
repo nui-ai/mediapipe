@@ -94,6 +94,11 @@ Cargo invokes CMake and Ninja to compile `libnui_tflite.so` and prepares the
 model files used by the hand and face trackers. The crate also accepts a
 caller-provided library and model directory. [Native build prerequisites](native/README.md#build-and-test) · [Using `nui-mediapipe` from another crate](docs/usage.md#use-from-another-crate)
 
+A clean build fetches the pinned TensorFlow Lite and XNNPACK sources, their
+dependencies, and three face models. The [native build backup](native/README.md#backup-for-pinned-native-build-inputs)
+preserves those inputs and shows how to rebuild offline if the upstream files
+become unavailable.
+
 ## Tracking and geometry
 
 - [Face detection, landmark inference, and region reuse](docs/face-tracking.md)
