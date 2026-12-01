@@ -19,13 +19,15 @@ entry points and patched parsers. [Bridge](../tflite_bridge.cc) · [TensorFlow p
 
 TensorFlow Lite and XNNPACK both affect model outputs and inference speed. The
 CMake build uses the TensorFlow, XNNPACK, cpuinfo, and pthreadpool revisions
-selected for the Bazel reference build. cpuinfo detects the CPU features used
-to select kernels at runtime, and pthreadpool supplies their worker threads.
+selected for the historical Bazel reference build at `fd4ea5ff3`. cpuinfo
+detects the CPU features used to select kernels at runtime, and pthreadpool
+supplies their worker threads.
 FXdiv and FP16 supply headers from the revisions selected by the pinned
 TensorFlow checkout's Bazel configuration. The pinned TensorFlow CMake project
 selects the remaining dependencies, including Abseil, Eigen, and FlatBuffers.
 These choices keep a clean build from picking up a newer upstream release
-silently. CMake verifies the checksums of the archives declared here. [MediaPipe WORKSPACE](../../../WORKSPACE) · [CMake source pins](CMakeLists.txt)
+silently. CMake verifies the checksums of the archives declared here.
+[CMake source pins](CMakeLists.txt)
 
 With these pins, the CMake build matched the historical Bazel runtime bit for
 bit on test inputs for all five models and on a captured Attention input.
@@ -48,7 +50,11 @@ cargo run --locked --release --example tflite-runtime-check -- \
   "$bundle_dir/lib/libnui_tflite.so" "$bundle_dir"
 ```
 
-The Rust checker loads the shared library, resolves the tracking runtime's C entry points, and invokes all five models with XNNPACK. It checks output tensor lengths, finite values, and repeatability. For Attention it registers the three existing custom operators before creating the interpreter.
+The Rust checker loads the shared library, resolves the tracking runtime's C
+entry points, and invokes all five models with XNNPACK. It checks output tensor
+lengths, finite values, and repeatability. For Attention it registers the three
+custom operators before creating the interpreter. Cargo's `bundled-runtime`
+feature also stages the face pose metadata generated from the canonical mesh.
 
 The CMake install and Cargo's `bundled-runtime` build also stage `licenses/`
 with the OpenCV attribution, native license texts, and corresponding Eigen

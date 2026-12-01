@@ -14,7 +14,16 @@ stage it with the hand and face models under the crate's `OUT_DIR`. This mode
 uses `tflite::Runtime::linked()` and `tflite::bundled_model_root()`. An application's
 build script receives the library directory as `DEP_NUI_TFLITE_LIB_DIR` and the
 model root as `DEP_NUI_TFLITE_MODEL_ROOT`. Use the library directory in the
-application's ELF runpath when running from the build tree.
+application's ELF runpath when running from the build tree. The build
+script also supplies `DEP_NUI_TFLITE_SOURCE_DIR`. Core uses that path to
+locate the two retained hand and face test images.
+
+The hand tracker runs a 192×192 palm detector when it needs more regions.
+It runs a 224×224 landmark model on each tracked or detected crop and returns
+21 viewport landmarks, 21 object landmarks, and scores for hand presence and
+handedness. Accepted landmarks supply tracking regions for the next frame.
+The [face tracker walkthrough](../../FACE_INFERENCE_WATERFALL.md) describes the
+parallel face pipeline and its face presence gate.
 
 ## Use from another crate
 
@@ -69,6 +78,6 @@ rectangle matched exactly.
 | Base face | 856 | 2.26 ms | 2.42 ms |
 | Attention face | 857 | 3.13 ms | 3.20 ms |
 
-The hand C ABI refers to the last surviving palm in each diagnostic record.
-The replay accounts for that layout when comparing the Rust tracker, which keeps
-each palm's own score and rectangles.
+The C++ reference's hand C ABI copied the last surviving palm's score and
+pre-expansion rectangles into each diagnostic record. The replay accounted
+for that layout. The Rust tracker keeps those values for each individual palm.

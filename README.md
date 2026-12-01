@@ -1,20 +1,24 @@
-# About this Branch
+# Rust hand and face tracking
 
-The `rustification` branch provides `nui-mediapipe`, a Rust library for detecting
-hands and faces, estimating their landmarks, and tracking them across frames.
-It also estimates head pose from face landmarks. Core's `mediapipe-rustification`
-branch uses it as a Cargo dependency. [Core integration](https://github.com/nui-ai/core/tree/mediapipe-rustification)
+`nui-mediapipe` is a Rust library for detecting hands and faces, estimating
+their landmarks, and tracking them across frames. It also estimates head pose
+from face landmarks. Core uses it as a Cargo dependency on its
+`mediapipe-rustification` branch. [Core integration](https://github.com/nui-ai/core/tree/mediapipe-rustification)
 
-This work builds on the C++ liberation of MediaPipe's hand tracking pipeline.
+The crate runs the models on the CPU with TensorFlow Lite and XNNPACK. The
+bundled build uses CMake and Ninja for the native inference library. The native
+source in this checkout consists of the TensorFlow Lite bridge and the three
+custom operators used by the Attention face model.
 
-# Liberation Process Overview
+## Liberation process
 
-The liberation work took the CPU hand tracker from MediaPipe v0.10.13 and
-reproduced its behavior in a single C++ component that could run without a
-MediaPipe graph. A single-calculator MediaPipe graph wrapped that same component
-during the transition. The work also produced a graph-free C++ face landmark
-tracker. The original per-frame comparison against the upstream graph covered
-hand tracking.
+MediaPipe v0.10.13 provided the CPU hand-tracking baseline, which had already
+been tested for consistent behavior and performance in Core's use cases. The
+liberation work reproduced its behavior in a single C++ component that could
+run without a MediaPipe graph. A single-calculator MediaPipe graph wrapped that
+same component during the transition. The work also produced a graph-free C++
+face landmark tracker. The original per-frame comparison against the upstream
+graph covered hand tracking.
 
 After each reduction, verification programs compared results from the same
 video frame by frame.
@@ -32,10 +36,11 @@ dominate the time per frame. The C++ component continued to propagate errors
 through Abseil status values. The comparison tools can also report differences
 when exact equality is too strict for the change being evaluated.
 
-The C++ reference revision documents the IDE setup, Bazel commands, and Python
-wheel workflow. [Historical build instructions](https://github.com/nui-ai/mediapipe/blob/561c25fb9720cf70aff2ce4c942e41e84c20df61/README.md#environment-setup)
+The C++ reference revision contains the graph sources and documents the IDE
+setup, Bazel commands, and Python wheel workflow.
+[Historical build instructions](https://github.com/nui-ai/mediapipe/blob/561c25fb9720cf70aff2ce4c942e41e84c20df61/README.md#environment-setup)
 
-# Rustification Process Overview
+## Rustification process overview
 
 The Rust work used the liberated C++ trackers as references. It moved frame
 preparation, palm and face detection processing, landmark decoding and
@@ -72,7 +77,9 @@ the archived guide from this checkout with:
 git show fd4ea5ff3:rust/mediapipe_tracking/parity-testing-guide.md
 ```
 
-[Recording inputs for tracker testing](rust/mediapipe_tracking/recording-test-clips.md)
+The original parity recordings and reports are local files under the ignored
+`parity-videos/` directory. The [recording guide](rust/mediapipe_tracking/recording-test-clips.md)
+describes how to capture new inputs for tracker testing.
 
 ## Build the Rust crate
 
@@ -87,8 +94,8 @@ Cargo invokes CMake and Ninja to compile `libnui_tflite.so` and prepares the
 model files used by the hand and face trackers. The crate also accepts a
 caller-provided library and model directory. [Native build prerequisites](mediapipe/liberated/tflite_runtime/README.md#build-and-test) · [Using `nui-mediapipe` from another crate](rust/mediapipe_tracking/README.md#use-from-another-crate)
 
-# Limitations / Out-of-Scope
+## Tracking and geometry
 
-The Rust build and parity checks cover CPU inference on Linux. The earlier
-liberation also focused on the CPU path because the original GPU path spans
-both MediaPipe's graph framework and individual calculators.
+- [Face detection, landmark inference, and region reuse](FACE_INFERENCE_WATERFALL.md)
+- [Face landmark coordinates and pose](FACE_LANDMARK_GEOMETRY.md)
+- [Native runtime licenses and redistribution](mediapipe/liberated/tflite_runtime/LICENSES.md)

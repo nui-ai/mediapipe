@@ -1,80 +1,18 @@
-# liberation project specific ignores
-output_data*
-
-# Local Codex settings
+/target/
+/rust/target/
+/.idea/
+/.clwb/
 /.codex/
 
-# Bazel / build ignores
-# note that some bazel files (and even yarn.lock) we do want tracked in git so they are not defined here to ignore.
-# note that third_party/ is a directory where project dependencies are vendored to the build by the original mediapipe
-# project and it should remain part of the git view of the repo.
-bazel-*
-BUILD.backup
-mediapipe/MediaPipe.xcodeproj
-mediapipe/MediaPipe.tulsiproj/*.tulsiconf-user
-mediapipe/provisioning_profile.mobileprovision
-mediapipe.egg-info
-node_modules/
-.configure.bazelrc
-.user.bazelrc
-
-# Clion ignores
-.clwb/
-
-# Python ignores
-__pycache__/
-*.py[cod]
-*.pyo
-*.pyd
-.Python
-env/
-venv/
-.env
-.venv
-pip-log.txt
-pip-delete-this-directory.txt
-.mypy_cache/
-.pytest_cache/
-.tox/
-.nox/
-.coverage
-htmlcov/
-.ipynb_checkpoints/
-.DS_Store
-
-# pip package building
-# https://chatgpt.com/s/t_691addbfd0b08191b96a5bbab162cf75 suggests a cleaner modern setup, but that's a lot of testing right now and I'm unsure whether our pip build does currently run isolated or not in each of our two branches to this repo (liberation, buildable-reference).
-dist/
-build/
-*.egg-info/
-
-# PyCharm ignores
-.idea/
-*.iml
-*.iws
-.idea/**
-
-# Ignore analysis output directory
-mediapipe_analysis/analysis/output/
-
-# Developer-specific video files
+# Local recordings and tracker results
+/parity-videos/
 /sample-video*.avi
 /output_video.mp4
-/parity-videos/
+/output_data*
 
-# Rust ignores (specific to rust/ folder)
-rust/target/
-/target/
-rust/*.rs.bk
-rust/*.dSYM/
-rust/coverage/
-rust/.cargo/
-rust/.rustup/
-rust/.env
-rust/.vscode/
-rust/.idea/
-rust/.DS_Store
-# Uncomment the next line if you do NOT want to track Cargo.lock
-rust/Cargo.lock
-# rust source files generated during the build from protobuf definitions
-rust/src/proto/
+# Local build outputs, including symlinks left by older checkouts
+/build/
+/dist/
+/bazel-*
+
+.DS_Store

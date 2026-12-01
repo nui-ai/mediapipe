@@ -11,7 +11,7 @@ foreach(model IN ITEMS palm_detection/palm_detection_full.tflite hand_landmark/h
   configure_file("${source}/mediapipe/modules/${model}" "${modules}/${model}" COPYONLY)
 endforeach()
 
-# Match the face model versions pinned in third_party/external_files.bzl.
+# Stage the exact face model versions used by the reference trackers.
 function(stage_face_model model generation hash)
   set(destination "${modules}/${model}")
   if(EXISTS "${destination}")

@@ -1,7 +1,8 @@
 # Procrustes bootstrapping in Face Geometry
 
-This document explains why MediaPipe's Face Geometry conversion invokes the
-weighted Procrustes solver three times for one accepted face-landmark result.
+This document explains why the Rust port of MediaPipe's Face Geometry
+conversion invokes the weighted Procrustes solver three times for one
+accepted face-landmark result.
 It focuses on the dependency between relative neural-network depth, perspective
 unprojection, scale estimation, and the final face pose. The broader coordinate
 and model semantics are documented in
@@ -223,13 +224,15 @@ The third invocation fits the canonical face to the final runtime metric cloud:
 T_{pose}=\operatorname{Procrustes}(C,M^{final},w).
 ```
 
-Unlike the first two invocations, the GeometryPipeline retains this complete
-similarity transform. Its uniform scale, proper rotation, and translation map
+The estimator returns this complete similarity transform. Its uniform scale,
+proper rotation, and translation map
 canonical-local homogeneous column vectors into the virtual camera's runtime
-metric coordinate system. The Rust API names this value `FacePoseTransform`;
-the current yaw calculation uses its rotation component.
+metric coordinate system. The crate returns a column-major
+`nalgebra::Matrix4<f32>`. Core wraps the transform as `FacePoseTransform`
+and can derive yaw from its rotation.
 
-The pipeline also applies the inverse transform to every final runtime landmark:
+The original MediaPipe geometry pipeline also applied the inverse transform
+to every final runtime landmark to produce a local mesh:
 
 ```math
 L_i=T_{pose}^{-1}M_i^{final}.
@@ -238,14 +241,10 @@ L_i=T_{pose}^{-1}M_i^{final}.
 The resulting $L_i$ values form the face-specific mesh in the canonical
 face's local coordinate frame. Applying $T_{pose}$ places that mesh back into
 runtime metric space. This inverse alignment removes global scale, rotation,
-and translation; it does not replace the landmarks with canonical vertices.
-Expression deformation, personal face shape, inference errors, and other
-per-landmark residuals therefore remain in the local mesh.
+and translation while preserving expression deformation, personal face
+shape, inference errors, and other per-landmark residuals.
 
-The full `FaceGeometry` result contains this mesh together with $T_{pose}$.
-The graph-free `FaceGeometryEstimator` currently carries only $T_{pose}$
-through the face C ABI because Core's current consumer needs pose rather than a
-second 468-point mesh.
+The Rust pose estimator ends at $T_{pose}$, which Core uses for head pose.
 
 ## What the three fits contribute
 
@@ -276,41 +275,22 @@ This spatial consensus is not temporal smoothing:
   pathological; and
 - the returned screen landmarks are not modified by any Procrustes result.
 
-Core's mean and One Euro landmark filters operate after the C ABI and combine
-values across time. They affect rendered landmarks, pinned landmark sets, and
-landmark-distance calculations. They do not alter the native GeometryPipeline's
-input or its `FacePoseTransform`. Temporal stabilization of yaw or full pose
-would therefore be an additional filter over the transform or its decomposed
-rotation, scale, and translation.
+Temporal stabilization of yaw or full pose would operate on the fitted
+transform or its decomposed rotation, scale, and translation across frames.
 
-## Graph-free face-tracker boundary
+## Inputs accepted by the Rust estimator
 
-The liberated tracker uses the face-landmark form of this algorithm:
-
-- geometry runs only for an accepted face when `estimate_pose` is enabled;
-- Base inference supplies its 468 landmarks;
-- Attention inference supplies its final refined first 468 landmarks, while
-  the ten iris-only landmarks are omitted because the canonical mesh has 468
-  vertices;
-- an image-space landmark cloud with negligible extent is accepted without a
-  pose because it cannot produce a stable fit; and
-- other geometry errors fail the frame rather than silently discarding pose.
-
-The source pipeline also contains special Z-reconstruction branches for
-six-point face-detector input. Those branches do not execute for the graph-free
-tracker's accepted face-landmark results and are outside this specification's
-three-fit path.
+The caller passes a Base or Attention landmark result to
+`FaceGeometry::estimate`. Base supplies all 468 points. Attention supplies
+478 points, of which the estimator uses the first 468, including the eye and
+lip refinements. A landmark cloud with negligible image-space extent
+returns no pose. Invalid inputs or a failed fit return an error.
 
 ## Implementation map
 
-- [`geometry_pipeline.cc`](../mediapipe/tasks/cc/vision/face_geometry/libs/geometry_pipeline.cc)
-  performs near-plane projection, the two scale-estimation fits, final
-  reconstruction, the pose fit, and inverse pose removal.
-- [`procrustes_solver.cc`](../mediapipe/tasks/cc/vision/face_geometry/libs/procrustes_solver.cc)
-  implements the weighted similarity solve and proper-rotation correction.
+- [`geometry.rs`](../rust/mediapipe_tracking/src/geometry.rs) performs
+  near-plane projection, the two scale-estimation fits, and the final pose
+  fit. Its weighted solver uses nalgebra for singular value decomposition.
 - [`geometry_pipeline_metadata_landmarks.pbtxt`](../mediapipe/tasks/cc/vision/face_geometry/data/geometry_pipeline_metadata_landmarks.pbtxt)
   identifies the 33 fitting landmarks and their weights and carries the
   canonical mesh data in its text representation.
-- [`face_geometry_estimator.cc`](../mediapipe/liberated/face_geometry_estimator.cc)
-  adapts accepted Base or Attention results to the 468-point GeometryPipeline
-  and retains its pose transform.

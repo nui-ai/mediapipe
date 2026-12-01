@@ -8,7 +8,7 @@ get_filename_component(MEDIAPIPE_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../.."
 set(TENSORFLOW_SOURCE_DIR "" CACHE PATH "TensorFlow checkout with the MediaPipe custom-op patch applied")
 if(NOT TENSORFLOW_SOURCE_DIR)
   find_program(PATCH_EXECUTABLE patch REQUIRED)
-  # Use the same TensorFlow revision and CPU custom-op sources as WORKSPACE.
+  # Match the TensorFlow revision and CPU custom-op patch from the reference build.
   FetchContent_Declare(nui_tensorflow
     URL https://github.com/tensorflow/tensorflow/archive/5329ec8dd396487982ef3e743f98c0195af39a6b.tar.gz
     URL_HASH SHA256=eb1f8d740d59ea3dee91108ab1fc19d91c4e9ac2fd17d9ab86d865c3c43d81c9
@@ -21,8 +21,7 @@ if(NOT TENSORFLOW_SOURCE_DIR)
   set(TENSORFLOW_SOURCE_DIR "${nui_tensorflow_SOURCE_DIR}")
 endif()
 
-# MediaPipe's WORKSPACE selects newer delegate dependencies than this TensorFlow
-# revision uses by default. Keep the inference-sensitive pins aligned.
+# Keep the inference-sensitive delegate pins from the reference build.
 FetchContent_Declare(xnnpack
   URL https://github.com/google/XNNPACK/archive/5ff876e4f88f4bec7a3ec853c366a33c8f797fb5.zip
   URL_HASH SHA256=72549a5af09ee22204904fc93d35d2a19351e32a46f26c4838dda005824e3576

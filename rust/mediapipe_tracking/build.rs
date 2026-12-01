@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Encodes the same canonical mesh and landmark weights used by the Bazel target.
+/// Encodes the canonical mesh and landmark weights embedded by the crate.
 fn encode_metadata(
     protoc: &Path,
     root: &Path,

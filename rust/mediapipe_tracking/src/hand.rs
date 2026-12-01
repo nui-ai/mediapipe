@@ -1,7 +1,7 @@
 //! Detects palms and tracks hand landmark regions across ordered RGB frames.
 //!
-//! Ports the tracking stages assembled in `mediapipe/liberated/hand_tracking.cc`
-//! to Rust with borrowed RGB frames and state owned by each tracker.
+//! Ports the liberated MediaPipe tracker to Rust with borrowed RGB frames
+//! and state owned by each tracker.
 
 use std::f32::consts::FRAC_PI_2;
 use std::path::Path;
