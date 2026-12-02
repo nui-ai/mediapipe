@@ -48,8 +48,13 @@ for your MediaPipe revision. The archive documents how to rebuild offline.
 
 Run from the MediaPipe checkout. The Linux build uses CMake 3.24 or later,
 Ninja, a C++17 compiler, Git, patch, and Python 3. The first configure
-downloads the native dependencies. Configure a new build directory when
-moving from the former CMake source location. [Tracking crate](../docs/usage.md)
+downloads the native dependencies. When Cargo reuses its output directory
+for a different checkout, the build script passes `--fresh` to CMake to
+reset the CMake configuration and logs the previous and current source paths.
+Use Cargo's `-vv` to see that warning when MediaPipe is a Git dependency.
+For a manual CMake build, pass `--fresh` when reusing a build directory from
+a different source location.
+[Tracking crate](../docs/usage.md)
 
 ```sh
 build_dir=/tmp/nui-tflite-native-build

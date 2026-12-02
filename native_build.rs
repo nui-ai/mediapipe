@@ -32,18 +32,22 @@ pub(super) fn build(root: &Path, output: &Path) -> Result<(), Box<dyn std::error
     watch_git_revision(root);
 
     let project = root.join(RUNTIME_PROJECT);
-    // Older native-build caches are tied to the previous CMake source directory.
     let build = output.join("tflite-build");
     let bundle = output.join("tracking_bundle");
-    run(
-        "configure the tracking runtime",
-        Command::new("cmake")
-            .arg("-S")
-            .arg(&project)
-            .arg("-B")
-            .arg(&build)
-            .args(["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"]),
-    )?;
+
+    let mut configure = Command::new("cmake");
+    if let Some(cached_source) = stale_cmake_source(&project, &build)? {
+        println!(
+            "cargo:warning=The tracking runtime's CMake cache points to '{}'. Running CMake --fresh for '{}'. \
+             The build would otherwise fail because CMake rejects a cache configured for a different source directory.",
+            cached_source.display(),
+            project.display()
+        );
+        configure.arg("--fresh");
+    }
+    configure.arg("-S").arg(&project).arg("-B").arg(&build);
+    configure.args(["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"]);
+    run("configure the tracking runtime", &mut configure)?;
     run(
         "build the tracking runtime",
         Command::new("cmake").arg("--build").arg(&build).args([
@@ -83,6 +87,36 @@ pub(super) fn build(root: &Path, output: &Path) -> Result<(), Box<dyn std::error
     println!("cargo::metadata=model_root={}", bundle.display());
     println!("cargo::metadata=source_dir={}", root.display());
     Ok(())
+}
+
+/// Returns the source directory in CMake's cache when it differs from the current project.
+fn stale_cmake_source(project: &Path, build: &Path) -> io::Result<Option<PathBuf>> {
+    let cache_path = build.join("CMakeCache.txt");
+    let cache = match fs::read_to_string(&cache_path) {
+        Ok(cache) => cache,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("could not read {}: {error}", cache_path.display()),
+            ));
+        }
+    };
+    let Some(cached_source) = cache
+        .lines()
+        .find_map(|line| line.strip_prefix("CMAKE_HOME_DIRECTORY:INTERNAL="))
+    else {
+        return Ok(None);
+    };
+
+    let source = project.canonicalize()?;
+    let cached_source = Path::new(cached_source);
+    let cache_matches_source = match cached_source.canonicalize() {
+        Ok(resolved) => source == resolved,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    Ok((!cache_matches_source).then(|| cached_source.to_path_buf()))
 }
 
 /// Reconfigures the native project when the checked-out Git commit changes.
