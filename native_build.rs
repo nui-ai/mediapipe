@@ -6,7 +6,8 @@ use std::process::Command;
 
 use super::METADATA_FILE;
 
-// See native/README.md#why-we-build-the-pinned-runtime-from-source.
+// See native/README.md for build instructions and
+// docs/c-cpp-build-requirement-options-going-forward.md for the pin and replacement options.
 const RUNTIME_PROJECT: &str = "native";
 const LIBRARY: &str = "libnui_tflite.so";
 // Core loads this relative path from the installed bundle.

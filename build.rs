@@ -9,6 +9,8 @@ const METADATA_FILE: &str = "geometry_pipeline_metadata.binarypb";
 #[cfg(feature = "bundled-runtime")]
 mod native_build;
 
+// The bundled-runtime feature builds the pinned TensorFlow Lite shared library.
+// See docs/c-cpp-build-requirement-options-going-forward.md for the pin and replacement options.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
