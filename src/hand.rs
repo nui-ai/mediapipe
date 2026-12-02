@@ -17,7 +17,7 @@ const LANDMARK_SIDE: usize = 224;
 const LANDMARK_COUNT: usize = 21;
 const PALM_MODEL: &str = "mediapipe/modules/palm_detection/palm_detection_full.tflite";
 const LANDMARK_MODEL: &str = "mediapipe/modules/hand_landmark/hand_landmark_full.tflite";
-const SCORE_THRESHOLD: f32 = 0.5;
+const DEFAULT_MIN_CONFIDENCE: f32 = 0.5;
 
 /// The top handedness label from the landmark model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,11 +71,31 @@ impl Tracker {
         })
     }
 
-    /// Detects additional regions when needed, then updates hands and tracking state.
+    /// Tracks hands with a minimum confidence of 0.5 for palm detections and hand presence.
     pub fn process(&mut self, image: &RgbImage<'_>) -> Result<FrameResult, String> {
+        self.process_with_given_thresholds(image, DEFAULT_MIN_CONFIDENCE, DEFAULT_MIN_CONFIDENCE)
+    }
+
+    /// Tracks hands using the supplied confidence thresholds for this frame.
+    ///
+    /// Both thresholds must be between 0 and 1 inclusive. The palm threshold filters
+    /// new detections when the detector runs. The presence threshold determines which
+    /// landmark results become hands and supply tracking regions for the next frame.
+    pub fn process_with_given_thresholds(
+        &mut self,
+        image: &RgbImage<'_>,
+        min_palm_detection_confidence: f32,
+        min_hand_presence_confidence: f32,
+    ) -> Result<FrameResult, String> {
+        if !(0.0..=1.0).contains(&min_palm_detection_confidence) {
+            return Err("min_palm_detection_confidence must be between zero and one".to_owned());
+        }
+        if !(0.0..=1.0).contains(&min_hand_presence_confidence) {
+            return Err("min_hand_presence_confidence must be between zero and one".to_owned());
+        }
         let dimensions = image.size().map(|side| side as f32);
         let palm_detections = if self.previous.len() < self.max_hands {
-            self.detect(image, dimensions)?
+            self.detect(image, dimensions, min_palm_detection_confidence)?
         } else {
             Vec::new()
         };
@@ -85,7 +105,9 @@ impl Tracker {
         );
         let mut hands = Vec::new();
         for region in candidates {
-            if let Some(hand) = self.infer(image, region, dimensions)? {
+            if let Some(hand) =
+                self.infer(image, region, dimensions, min_hand_presence_confidence)?
+            {
                 hands.push(hand);
             }
         }
@@ -103,13 +125,18 @@ impl Tracker {
         &mut self,
         image: &RgbImage<'_>,
         dimensions: [f32; 2],
+        min_palm_detection_confidence: f32,
     ) -> Result<Vec<PalmDetection>, String> {
         let shape = [PALM_SIDE; 2];
         let (region, padding) = Region::full(image).letterboxed(shape);
         let input = crop(image, region, shape, Border::Zero, [0.0, 1.0])?;
         let outputs = self.detector.invoke(&input)?;
-        let detections =
-            detection::decode::<7>(&outputs, &self.anchors, PALM_SIDE as f32, SCORE_THRESHOLD)?;
+        let detections = detection::decode::<7>(
+            &outputs,
+            &self.anchors,
+            PALM_SIDE as f32,
+            min_palm_detection_confidence,
+        )?;
         let [width, height] = padding.map(|value| 1.0 - 2.0 * value);
         let unpad = |[x, y]: [f32; 2]| [(x - padding[0]) / width, (y - padding[1]) / height];
         Ok(detection::suppress(detections, self.max_hands)
@@ -141,6 +168,7 @@ impl Tracker {
         image: &RgbImage<'_>,
         region: HandRect,
         dimensions: [f32; 2],
+        min_hand_presence_confidence: f32,
     ) -> Result<Option<Hand>, String> {
         let shape = [LANDMARK_SIDE; 2];
         let (pixels, padding) = region.in_pixels(dimensions).letterboxed(shape);
@@ -155,7 +183,7 @@ impl Tracker {
         let [left_score] = handedness.as_slice() else {
             return Err("expected one hand handedness score".to_owned());
         };
-        if *presence_score < SCORE_THRESHOLD {
+        if *presence_score < min_hand_presence_confidence {
             return Ok(None);
         }
         let (handedness, handedness_score) = if *left_score >= 0.5 {
