@@ -16,7 +16,7 @@ that rectangle.
 1. **Choose the candidate regions.** The short-range face detector runs when
    the tracker has fewer retained regions than `max_faces`, or on every frame
    with `use_previous_landmarks` disabled. It takes a letterboxed 128×128 input,
-   filters detections by `min_detection_confidence`, and projects the
+   filters detections by `face_detection_confidence_threshold`, and projects the
    surviving boxes and keypoints back into the frame. The eye keypoints
    orient each rectangle. The crop is square in pixels and enlarged by 1.5.
 2. **Merge detected and retained regions.** When their bounding rectangles
@@ -28,7 +28,7 @@ that rectangle.
    also produces separate XY tensors for 80 lip points, 71 points for each
    eye, and five points for each iris.
 4. **Apply the presence gate.** The tracker converts the logit with a sigmoid.
-   A score below `min_tracking_confidence` discards the attempt. A score equal
+   A score below `face_presence_confidence_threshold` discards the attempt. A score equal
    to the threshold is accepted.
 5. **Decode and project accepted landmarks.** Base returns 468 points.
    Attention refines lip and eye XY, adds both irises, and uses the

@@ -17,7 +17,8 @@ const LANDMARK_SIDE: usize = 224;
 const LANDMARK_COUNT: usize = 21;
 const PALM_MODEL: &str = "mediapipe/modules/palm_detection/palm_detection_full.tflite";
 const LANDMARK_MODEL: &str = "mediapipe/modules/hand_landmark/hand_landmark_full.tflite";
-const DEFAULT_MIN_CONFIDENCE: f32 = 0.5;
+const DEFAULT_PALM_DETECTION_CONFIDENCE_THRESHOLD: f32 = 0.5;
+const DEFAULT_HAND_PRESENCE_CONFIDENCE_THRESHOLD: f32 = 0.5;
 
 /// The top handedness label from the landmark model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +74,11 @@ impl Tracker {
 
     /// Tracks hands with a minimum confidence of 0.5 for palm detections and hand presence.
     pub fn process(&mut self, image: &RgbImage<'_>) -> Result<FrameResult, String> {
-        self.process_with_given_thresholds(image, DEFAULT_MIN_CONFIDENCE, DEFAULT_MIN_CONFIDENCE)
+        self.process_with_given_thresholds(
+            image,
+            DEFAULT_PALM_DETECTION_CONFIDENCE_THRESHOLD,
+            DEFAULT_HAND_PRESENCE_CONFIDENCE_THRESHOLD,
+        )
     }
 
     /// Tracks hands using the supplied confidence thresholds for this frame.
@@ -84,18 +89,22 @@ impl Tracker {
     pub fn process_with_given_thresholds(
         &mut self,
         image: &RgbImage<'_>,
-        min_palm_detection_confidence: f32,
-        min_hand_presence_confidence: f32,
+        palm_detection_confidence_threshold: f32,
+        hand_presence_confidence_threshold: f32,
     ) -> Result<FrameResult, String> {
-        if !(0.0..=1.0).contains(&min_palm_detection_confidence) {
-            return Err("min_palm_detection_confidence must be between zero and one".to_owned());
+        if !(0.0..=1.0).contains(&palm_detection_confidence_threshold) {
+            return Err(
+                "palm_detection_confidence_threshold must be between zero and one".to_owned(),
+            );
         }
-        if !(0.0..=1.0).contains(&min_hand_presence_confidence) {
-            return Err("min_hand_presence_confidence must be between zero and one".to_owned());
+        if !(0.0..=1.0).contains(&hand_presence_confidence_threshold) {
+            return Err(
+                "hand_presence_confidence_threshold must be between zero and one".to_owned(),
+            );
         }
         let dimensions = image.size().map(|side| side as f32);
         let palm_detections = if self.previous.len() < self.max_hands {
-            self.detect(image, dimensions, min_palm_detection_confidence)?
+            self.detect(image, dimensions, palm_detection_confidence_threshold)?
         } else {
             Vec::new()
         };
@@ -105,9 +114,12 @@ impl Tracker {
         );
         let mut hands = Vec::new();
         for region in candidates {
-            if let Some(hand) =
-                self.infer(image, region, dimensions, min_hand_presence_confidence)?
-            {
+            if let Some(hand) = self.infer(
+                image,
+                region,
+                dimensions,
+                hand_presence_confidence_threshold,
+            )? {
                 hands.push(hand);
             }
         }
@@ -125,7 +137,7 @@ impl Tracker {
         &mut self,
         image: &RgbImage<'_>,
         dimensions: [f32; 2],
-        min_palm_detection_confidence: f32,
+        palm_detection_confidence_threshold: f32,
     ) -> Result<Vec<PalmDetection>, String> {
         let shape = [PALM_SIDE; 2];
         let (region, padding) = Region::full(image).letterboxed(shape);
@@ -135,7 +147,7 @@ impl Tracker {
             &outputs,
             &self.anchors,
             PALM_SIDE as f32,
-            min_palm_detection_confidence,
+            palm_detection_confidence_threshold,
         )?;
         let [width, height] = padding.map(|value| 1.0 - 2.0 * value);
         let unpad = |[x, y]: [f32; 2]| [(x - padding[0]) / width, (y - padding[1]) / height];
@@ -168,7 +180,7 @@ impl Tracker {
         image: &RgbImage<'_>,
         region: HandRect,
         dimensions: [f32; 2],
-        min_hand_presence_confidence: f32,
+        hand_presence_confidence_threshold: f32,
     ) -> Result<Option<Hand>, String> {
         let shape = [LANDMARK_SIDE; 2];
         let (pixels, padding) = region.in_pixels(dimensions).letterboxed(shape);
@@ -183,7 +195,7 @@ impl Tracker {
         let [left_score] = handedness.as_slice() else {
             return Err("expected one hand handedness score".to_owned());
         };
-        if *presence_score < min_hand_presence_confidence {
+        if *presence_score < hand_presence_confidence_threshold {
             return Ok(None);
         }
         let (handedness, handedness_score) = if *left_score >= 0.5 {

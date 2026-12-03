@@ -23,8 +23,8 @@ pub struct Options {
     pub max_faces: usize,
     pub use_previous_landmarks: bool,
     pub with_attention: bool,
-    pub min_detection_confidence: f32,
-    pub min_tracking_confidence: f32,
+    pub face_detection_confidence_threshold: f32,
+    pub face_presence_confidence_threshold: f32,
     pub xnnpack_num_threads: i32,
 }
 
@@ -56,11 +56,15 @@ impl Tracker {
         if options.max_faces == 0 {
             return Err("max_faces must be positive".to_owned());
         }
-        if !(0.0..=1.0).contains(&options.min_detection_confidence) {
-            return Err("min_detection_confidence must be between zero and one".to_owned());
+        if !(0.0..=1.0).contains(&options.face_detection_confidence_threshold) {
+            return Err(
+                "face_detection_confidence_threshold must be between zero and one".to_owned(),
+            );
         }
-        if !(0.0..=1.0).contains(&options.min_tracking_confidence) {
-            return Err("min_tracking_confidence must be between zero and one".to_owned());
+        if !(0.0..=1.0).contains(&options.face_presence_confidence_threshold) {
+            return Err(
+                "face_presence_confidence_threshold must be between zero and one".to_owned(),
+            );
         }
         let landmarks_path = if options.with_attention {
             ATTENTION_MODEL
@@ -133,7 +137,7 @@ impl Tracker {
             &outputs,
             &self.anchors,
             DETECTOR_SIDE as f32,
-            self.options.min_detection_confidence,
+            self.options.face_detection_confidence_threshold,
         )?;
         let [width, height] = dimensions;
         let scale = [
@@ -180,7 +184,7 @@ impl Tracker {
         let Some(mut result) = face_landmarks::decode(
             &outputs,
             self.options.with_attention,
-            self.options.min_tracking_confidence,
+            self.options.face_presence_confidence_threshold,
         )?
         else {
             return Ok(None);

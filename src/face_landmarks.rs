@@ -53,7 +53,7 @@ pub struct LandmarkOutput {
 pub fn decode(
     outputs: &[Vec<f32>],
     attention: bool,
-    min_presence: f32,
+    face_presence_confidence_threshold: f32,
 ) -> Result<Option<LandmarkOutput>, &'static str> {
     let (mesh, refinements, presence) = match outputs {
         [mesh, presence] if !attention => (mesh, &[][..], presence),
@@ -64,7 +64,7 @@ pub fn decode(
         return Err("expected one face presence logit");
     };
     let presence_score = sigmoid(*logit);
-    if presence_score < min_presence {
+    if presence_score < face_presence_confidence_threshold {
         return Ok(None);
     }
     if mesh.len() != MESH_POINTS * 3 {
