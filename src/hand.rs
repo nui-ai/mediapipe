@@ -39,9 +39,19 @@ pub struct Hand {
 
 /// Palm detector information for the current frame's surviving boxes.
 pub struct PalmDetection {
+    /// Confidence reported by the palm detector.
     pub score: f32,
+
+    /// All seven palm keypoints as normalized image coordinates, in the same space as viewport landmark X and Y.
+    pub viewport_keypoints: [[f32; 2]; 7],
+
+    /// The axis-aligned palm detector box.
     pub detected: HandRect,
+
+    /// The palm detector box rotated using the detected palm keypoints.
     pub oriented: HandRect,
+
+    /// The shifted and enlarged palm rectangle considered as a candidate for landmark inference.
     pub expanded: HandRect,
 }
 
@@ -157,7 +167,8 @@ impl Tracker {
                 let mut bounds = detection.bounds;
                 bounds.min = unpad(bounds.min);
                 bounds.size = [bounds.size[0] / width, bounds.size[1] / height];
-                let axes = [unpad(detection.keypoints[0]), unpad(detection.keypoints[2])];
+                let viewport_keypoints = detection.keypoints.map(unpad);
+                let axes = [viewport_keypoints[0], viewport_keypoints[2]];
                 let oriented = HandRect::aligned(bounds, axes, dimensions, FRAC_PI_2);
                 let detected = HandRect {
                     rotation_radians: 0.0,
@@ -166,6 +177,7 @@ impl Tracker {
                 let expanded = oriented.expanded(dimensions, 2.6, -0.5);
                 PalmDetection {
                     score: detection.score,
+                    viewport_keypoints,
                     detected,
                     oriented,
                     expanded,
