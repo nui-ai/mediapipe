@@ -1,4 +1,4 @@
-//! Detects palms and tracks hand landmark regions across ordered RGB frames.
+//! Runs landmark inference in selected crops and tracks hand regions across RGB frames.
 //!
 //! Ports the liberated MediaPipe tracker to Rust with borrowed RGB frames
 //! and state owned by each tracker.
@@ -34,6 +34,11 @@ pub struct Hand {
     pub presence_score: f32,
     pub handedness: Handedness,
     pub handedness_score: f32,
+
+    /// The rotated crop rectangle for the image region fed to landmark inference on this frame.
+    pub landmark_input_rect: HandRect,
+
+    /// The rectangle derived from this frame's landmarks for tracking on the next frame.
     pub rect_from_landmarks: HandRect,
 }
 
@@ -65,7 +70,7 @@ pub struct FrameResult {
 pub struct Tracker {
     max_hands: usize,
     detector: Model,
-    landmarks: Model,
+    landmarks: LandmarkModel,
     anchors: Vec<[f32; 2]>,
     previous: Vec<HandRect>,
 }
@@ -76,7 +81,7 @@ impl Tracker {
         Ok(Self {
             max_hands,
             detector: runtime.open(&assets.join(PALM_MODEL), 1, false)?,
-            landmarks: runtime.open(&assets.join(LANDMARK_MODEL), 1, false)?,
+            landmarks: LandmarkModel::new(runtime, assets)?,
             anchors: detection::anchor_centers(PALM_SIDE),
             previous: Vec::new(),
         })
@@ -107,11 +112,7 @@ impl Tracker {
                 "palm_detection_confidence_threshold must be between zero and one".to_owned(),
             );
         }
-        if !(0.0..=1.0).contains(&hand_presence_confidence_threshold) {
-            return Err(
-                "hand_presence_confidence_threshold must be between zero and one".to_owned(),
-            );
-        }
+        validate_presence_threshold(hand_presence_confidence_threshold)?;
         let dimensions = image.size().map(|side| side as f32);
         let palm_detections = if self.previous.len() < self.max_hands {
             self.detect(image, dimensions, palm_detection_confidence_threshold)?
@@ -124,7 +125,7 @@ impl Tracker {
         );
         let mut hands = Vec::new();
         for region in candidates {
-            if let Some(hand) = self.infer(
+            if let Some(hand) = self.landmarks.infer_crop(
                 image,
                 region,
                 dimensions,
@@ -185,9 +186,44 @@ impl Tracker {
             })
             .collect())
     }
+}
 
-    /// Decodes the trained hand outputs and derives the next crop from the viewport landmarks.
-    fn infer(
+/// Runs the hand landmark model over a selected crop, with no palm detector or tracking history.
+pub struct LandmarkModel {
+    model: Model,
+}
+
+impl LandmarkModel {
+    /// Opens the hand landmark model beneath the supplied asset root.
+    pub fn new(runtime: &Runtime, assets: &Path) -> Result<Self, String> {
+        Ok(Self {
+            model: runtime.open(&assets.join(LANDMARK_MODEL), 1, false)?,
+        })
+    }
+
+    /// Runs the tracker's landmark pass on a caller-selected crop.
+    ///
+    /// The crop must be a rectangle in source-image pixels, expressed as an image-normalized
+    /// `HandRect`. The landmark pass pads it to the model's square input aspect, samples the
+    /// RGB image, and reports the actual sampled rectangle.
+    /// Returns `Ok(None)` when the model's presence score is below the threshold in `[0, 1]`.
+    pub fn infer_from_convex_quadrilateral(
+        &mut self,
+        image: &RgbImage<'_>,
+        region: HandRect,
+        hand_presence_confidence_threshold: f32,
+    ) -> Result<Option<Hand>, String> {
+        validate_presence_threshold(hand_presence_confidence_threshold)?;
+        self.infer_crop(
+            image,
+            region,
+            image.size().map(|side| side as f32),
+            hand_presence_confidence_threshold,
+        )
+    }
+
+    /// Samples the crop, decodes the model outputs, and derives the rectangle for continued tracking.
+    fn infer_crop(
         &mut self,
         image: &RgbImage<'_>,
         region: HandRect,
@@ -197,7 +233,7 @@ impl Tracker {
         let shape = [LANDMARK_SIDE; 2];
         let (pixels, padding) = region.in_pixels(dimensions).letterboxed(shape);
         let input = crop(image, pixels, shape, Border::Replicate, [0.0, 1.0])?;
-        let outputs = self.landmarks.invoke(&input)?;
+        let outputs = self.model.invoke(&input)?;
         let [viewport, presence, handedness, object] = outputs.as_slice() else {
             return Err("expected four hand landmark output tensors".to_owned());
         };
@@ -233,15 +269,30 @@ impl Tracker {
             read_points(object)?.map(|[x, y, z]| [cos * x - sin * y, sin * x + cos * y, z]);
         let rect_from_landmarks =
             landmark_rect(&viewport_landmarks, dimensions).expanded(dimensions, 2.0, -0.1);
+        let [image_width, image_height] = dimensions;
+        let landmark_input_rect = HandRect {
+            center: [pixels.center[0] / image_width, pixels.center[1] / image_height],
+            size: [pixels.size[0] / image_width, pixels.size[1] / image_height],
+            rotation_radians: pixels.rotation_radians,
+        };
         Ok(Some(Hand {
             viewport_landmarks,
             object_landmarks,
             presence_score: *presence_score,
             handedness,
             handedness_score,
+            landmark_input_rect,
             rect_from_landmarks,
         }))
     }
+}
+
+/// Checks the presence threshold before running any model.
+fn validate_presence_threshold(threshold: f32) -> Result<(), String> {
+    if !(0.0..=1.0).contains(&threshold) {
+        return Err("hand_presence_confidence_threshold must be between zero and one".to_owned());
+    }
+    Ok(())
 }
 
 /// Interprets a model output as 21 XYZ landmarks.
