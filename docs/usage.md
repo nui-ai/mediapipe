@@ -23,6 +23,14 @@ The hand tracker runs a 192×192 palm detector when it needs more regions.
 It runs a 224×224 landmark model on each tracked or detected crop and returns
 21 viewport landmarks, 21 object landmarks, and scores for hand presence and
 handedness. Accepted landmarks supply tracking regions for the next frame.
+
+`FrameResult::palm_detection_ran` distinguishes a skipped detector pass from
+one that ran and returned no palms. `palm_detections` lists the confidences,
+keypoints, and rectangles of the returned palms. For each accepted hand,
+`Hand::landmark_input_source` identifies which detection or previous-frame
+hand supplied the crop. `landmark_input_rect` is the region sampled for this
+frame, and `rect_from_landmarks` is the candidate computed for the next frame.
+
 The [face tracker walkthrough](face-tracking.md) describes the
 parallel face pipeline and its face presence gate.
 
@@ -60,6 +68,30 @@ fn track_frame(
     tracker.process(&RgbImage::new(rgb, width, height, stride)?)
 }
 ```
+
+### Detect palms in a single frame
+
+With `bundled-runtime`, open the palm detector once and reuse it for each
+decoded RGB8 frame. Supply the source dimensions and row stride through
+`RgbImage`. The detector prepares its tensor and returns `PalmDetection`
+boxes and keypoints in source-image coordinates.
+
+```rust
+use std::num::NonZeroUsize;
+
+use nui_mediapipe::{hand::{PalmDetection, PalmDetector}, preprocess::RgbImage};
+
+fn detect_palms(frames: &[RgbImage<'_>]) -> Result<Vec<Vec<PalmDetection>>, String> {
+    let mut detector = PalmDetector::new()?;
+    frames.iter()
+        .map(|frame| detector.detect(frame, 0.5, NonZeroUsize::MIN))
+        .collect()
+}
+```
+
+Each detection's `expanded` rectangle is a candidate for landmark inference.
+The tracker can discard that candidate during overlap filtering. For a custom installation, use
+`PalmDetector::with_runtime` with its loaded runtime and model asset root.
 
 ## Tracker test recordings
 

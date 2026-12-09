@@ -1,21 +1,23 @@
-//! Runs landmark inference in selected crops and tracks hand regions across RGB frames.
+//! Detects palms, runs landmark inference in selected crops, and tracks hand regions across RGB frames.
 //!
 //! Ports the liberated MediaPipe tracker to Rust with borrowed RGB frames
 //! and state owned by each tracker.
 
+mod palm;
+
+use palm::validate_palm_detection_threshold;
+pub use palm::{PalmDetection, PalmDetector};
 use std::f32::consts::FRAC_PI_2;
+use std::num::NonZeroUsize;
 use std::path::Path;
 
-use crate::detection;
-use crate::preprocess::{Border, Region, RgbImage, crop};
+use crate::preprocess::{Border, RgbImage, crop};
 pub use crate::roi::TrackingRect as HandRect;
 use crate::roi::{merge_regions, normalize_radians, rotation_between};
 use crate::tflite::{Model, Runtime};
 
-const PALM_SIDE: usize = 192;
 const LANDMARK_SIDE: usize = 224;
 const LANDMARK_COUNT: usize = 21;
-const PALM_MODEL: &str = "mediapipe/modules/palm_detection/palm_detection_full.tflite";
 const LANDMARK_MODEL: &str = "mediapipe/modules/hand_landmark/hand_landmark_full.tflite";
 const DEFAULT_PALM_DETECTION_CONFIDENCE_THRESHOLD: f32 = 0.5;
 const DEFAULT_HAND_PRESENCE_CONFIDENCE_THRESHOLD: f32 = 0.5;
@@ -25,6 +27,18 @@ const DEFAULT_HAND_PRESENCE_CONFIDENCE_THRESHOLD: f32 = 0.5;
 pub enum Handedness {
     Left,
     Right,
+}
+
+/// Identifies where the crop fed to landmark inference came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LandmarkInputSource {
+    /// The expanded crop of the palm at this index in [`FrameResult::palm_detections`].
+    PalmDetection { detection_index: usize },
+    /// The tracking rectangle of the hand at this index in [`FrameResult::hands`] from the
+    /// previous successful tracker call.
+    Tracking { previous_hand_index: usize },
+    /// A rectangle passed to [`LandmarkModel::infer_from_convex_quadrilateral`].
+    CallerProvided,
 }
 
 /// Viewport and object landmarks from one accepted hand, plus their model confidences.
@@ -38,56 +52,52 @@ pub struct Hand {
     /// The rotated crop rectangle for the image region fed to landmark inference on this frame.
     pub landmark_input_rect: HandRect,
 
+    /// The source of the crop that survived region selection and reached landmark inference.
+    pub landmark_input_source: LandmarkInputSource,
+
     /// The rectangle derived from this frame's landmarks for tracking on the next frame.
     pub rect_from_landmarks: HandRect,
 }
 
-/// Palm detector information for the current frame's surviving boxes.
-pub struct PalmDetection {
-    /// Confidence reported by the palm detector.
-    pub score: f32,
-
-    /// All seven palm keypoints as normalized image coordinates, in the same space as viewport landmark X and Y.
-    pub viewport_keypoints: [[f32; 2]; 7],
-
-    /// The axis-aligned palm detector box.
-    pub detected: HandRect,
-
-    /// The palm detector box rotated using the detected palm keypoints.
-    pub oriented: HandRect,
-
-    /// The shifted and enlarged palm rectangle considered as a candidate for landmark inference.
-    pub expanded: HandRect,
-}
-
-/// Accepted hands and diagnostic boxes from any detector pass.
+/// Landmark results and palm detections for one processed frame.
 pub struct FrameResult {
+    /// Hands whose landmark results met the hand presence threshold.
     pub hands: Vec<Hand>,
+    /// Empty when the tracker skips palm detection or no palms meet the palm threshold.
     pub palm_detections: Vec<PalmDetection>,
+    /// Whether the palm detector ran on this frame, even if it found no palms.
+    pub palm_detection_ran: bool,
 }
 
-/// Owns the two hand models and the regions retained from previous landmarks.
+/// Tracks hands across frames while keeping the palm and landmark models loaded.
+///
+/// Reuse the tracker for frames from the same stream. Each successful call updates
+/// the tracking rectangles that the next frame can use.
 pub struct Tracker {
     max_hands: usize,
-    detector: Model,
+    detector: PalmDetector,
     landmarks: LandmarkModel,
-    anchors: Vec<[f32; 2]>,
     previous: Vec<HandRect>,
 }
 
 impl Tracker {
-    /// Opens the full palm and landmark models beneath the specified asset root.
+    /// Loads both models from the asset root and starts with an empty set of tracking rectangles.
+    ///
+    /// `max_hands` caps the results from a palm detector pass. It also sets how many
+    /// tracking rectangles the tracker needs before it can skip palm detection.
     pub fn new(runtime: &Runtime, assets: &Path, max_hands: usize) -> Result<Self, String> {
         Ok(Self {
             max_hands,
-            detector: runtime.open(&assets.join(PALM_MODEL), 1, false)?,
+            detector: PalmDetector::with_runtime(runtime, assets)?,
             landmarks: LandmarkModel::new(runtime, assets)?,
-            anchors: detection::anchor_centers(PALM_SIDE),
             previous: Vec::new(),
         })
     }
 
     /// Tracks hands with a minimum confidence of 0.5 for palm detections and hand presence.
+    ///
+    /// Uses the loaded models and region selection described by
+    /// [`Self::process_with_given_thresholds`].
     pub fn process(&mut self, image: &RgbImage<'_>) -> Result<FrameResult, String> {
         self.process_with_given_thresholds(
             image,
@@ -96,38 +106,55 @@ impl Tracker {
         )
     }
 
-    /// Tracks hands using the supplied confidence thresholds for this frame.
+    /// Tracks hands in one frame using the supplied thresholds and any existing tracking rectangles.
     ///
-    /// Both thresholds must be between 0 and 1 inclusive. The palm threshold filters
-    /// new detections when the detector runs. The presence threshold determines which
-    /// landmark results become hands and supply tracking regions for the next frame.
+    /// The tracker runs palm detection when it has fewer tracking rectangles than
+    /// `max_hands`. It filters overlaps among expanded palm crops and tracking
+    /// rectangles before landmark inference, giving tracking rectangles priority.
+    /// This can drop overlapping palm crops on the first frame as well. See
+    /// [`PalmDetector::detect`] for standalone first-frame parity.
+    ///
+    /// Both thresholds must be in `[0, 1]`. The palm threshold filters detections
+    /// when the detector runs. The presence threshold determines which landmark
+    /// results become hands and supply tracking rectangles for the next frame.
+    /// If a frame skips palm detection and presence falls below the threshold
+    /// for a tracked hand, the tracker runs palm detection on the next frame.
     pub fn process_with_given_thresholds(
         &mut self,
         image: &RgbImage<'_>,
         palm_detection_confidence_threshold: f32,
         hand_presence_confidence_threshold: f32,
     ) -> Result<FrameResult, String> {
-        if !(0.0..=1.0).contains(&palm_detection_confidence_threshold) {
-            return Err(
-                "palm_detection_confidence_threshold must be between zero and one".to_owned(),
-            );
-        }
+        validate_palm_detection_threshold(palm_detection_confidence_threshold)?;
         validate_presence_threshold(hand_presence_confidence_threshold)?;
         let dimensions = image.size().map(|side| side as f32);
-        let palm_detections = if self.previous.len() < self.max_hands {
-            self.detect(image, dimensions, palm_detection_confidence_threshold)?
+        let detection_limit =
+            NonZeroUsize::new(self.max_hands).filter(|limit| self.previous.len() < limit.get());
+        let palm_detections = if let Some(limit) = detection_limit {
+            self.detector
+                .detect(image, palm_detection_confidence_threshold, limit)?
         } else {
             Vec::new()
         };
-        let candidates = merge_regions(
-            palm_detections.iter().map(|palm| palm.expanded),
-            &self.previous,
-        );
+        let detected = palm_detections
+            .iter()
+            .enumerate()
+            .map(|(detection_index, palm)| {
+                (
+                    palm.expanded,
+                    LandmarkInputSource::PalmDetection { detection_index },
+                )
+            });
+        let tracked = self.previous.iter().copied().enumerate().map(|(index, rect)| {
+            (rect, LandmarkInputSource::Tracking { previous_hand_index: index })
+        });
+        let candidates = merge_regions(detected.chain(tracked), |(rect, _)| *rect);
         let mut hands = Vec::new();
-        for region in candidates {
+        for (region, source) in candidates {
             if let Some(hand) = self.landmarks.infer_crop(
                 image,
                 region,
+                source,
                 dimensions,
                 hand_presence_confidence_threshold,
             )? {
@@ -140,73 +167,35 @@ impl Tracker {
         Ok(FrameResult {
             hands,
             palm_detections,
+            palm_detection_ran: detection_limit.is_some(),
         })
-    }
-
-    /// Projects weighted palm detections out of the letterboxed image.
-    fn detect(
-        &mut self,
-        image: &RgbImage<'_>,
-        dimensions: [f32; 2],
-        palm_detection_confidence_threshold: f32,
-    ) -> Result<Vec<PalmDetection>, String> {
-        let shape = [PALM_SIDE; 2];
-        let (region, padding) = Region::full(image).letterboxed(shape);
-        let input = crop(image, region, shape, Border::Zero, [0.0, 1.0])?;
-        let outputs = self.detector.invoke(&input)?;
-        let detections = detection::decode::<7>(
-            &outputs,
-            &self.anchors,
-            PALM_SIDE as f32,
-            palm_detection_confidence_threshold,
-        )?;
-        let [width, height] = padding.map(|value| 1.0 - 2.0 * value);
-        let unpad = |[x, y]: [f32; 2]| [(x - padding[0]) / width, (y - padding[1]) / height];
-        Ok(detection::suppress(detections, self.max_hands)
-            .into_iter()
-            .map(|detection| {
-                let mut bounds = detection.bounds;
-                bounds.min = unpad(bounds.min);
-                bounds.size = [bounds.size[0] / width, bounds.size[1] / height];
-                let viewport_keypoints = detection.keypoints.map(unpad);
-                let axes = [viewport_keypoints[0], viewport_keypoints[2]];
-                let oriented = HandRect::aligned(bounds, axes, dimensions, FRAC_PI_2);
-                let detected = HandRect {
-                    rotation_radians: 0.0,
-                    ..oriented
-                };
-                let expanded = oriented.expanded(dimensions, 2.6, -0.5);
-                PalmDetection {
-                    score: detection.score,
-                    viewport_keypoints,
-                    detected,
-                    oriented,
-                    expanded,
-                }
-            })
-            .collect())
     }
 }
 
-/// Runs the hand landmark model over a selected crop, with no palm detector or tracking history.
+/// Runs landmark inference independently on caller-selected crops using one loaded model.
 pub struct LandmarkModel {
     model: Model,
 }
 
 impl LandmarkModel {
-    /// Opens the hand landmark model beneath the supplied asset root.
+    /// Loads the hand landmark model from the asset root for reuse across calls.
     pub fn new(runtime: &Runtime, assets: &Path) -> Result<Self, String> {
         Ok(Self {
             model: runtime.open(&assets.join(LANDMARK_MODEL), 1, false)?,
         })
     }
 
-    /// Runs the tracker's landmark pass on a caller-selected crop.
+    /// Runs the same landmark stage as [`Tracker`] on a caller-selected crop.
     ///
-    /// The crop must be a rectangle in source-image pixels, expressed as an image-normalized
-    /// `HandRect`. The landmark pass pads it to the model's square input aspect, samples the
-    /// RGB image, and reports the actual sampled rectangle.
-    /// Returns `Ok(None)` when the model's presence score is below the threshold in `[0, 1]`.
+    /// Supply the full decoded RGB8 image and a rotated rectangle encoded as a
+    /// [`HandRect`], with its center and size normalized to the image dimensions.
+    /// To use a palm detection, pass its [`PalmDetection::expanded`] rectangle
+    /// and the image used to detect it. This method pads the crop to a square in
+    /// source-image pixels and reports the sampled rectangle in
+    /// [`Hand::landmark_input_rect`] with [`LandmarkInputSource::CallerProvided`].
+    ///
+    /// The hand presence threshold must be in `[0, 1]`. A result with a lower
+    /// presence score returns `Ok(None)`.
     pub fn infer_from_convex_quadrilateral(
         &mut self,
         image: &RgbImage<'_>,
@@ -217,6 +206,7 @@ impl LandmarkModel {
         self.infer_crop(
             image,
             region,
+            LandmarkInputSource::CallerProvided,
             image.size().map(|side| side as f32),
             hand_presence_confidence_threshold,
         )
@@ -227,6 +217,7 @@ impl LandmarkModel {
         &mut self,
         image: &RgbImage<'_>,
         region: HandRect,
+        landmark_input_source: LandmarkInputSource,
         dimensions: [f32; 2],
         hand_presence_confidence_threshold: f32,
     ) -> Result<Option<Hand>, String> {
@@ -282,6 +273,7 @@ impl LandmarkModel {
             handedness,
             handedness_score,
             landmark_input_rect,
+            landmark_input_source,
             rect_from_landmarks,
         }))
     }

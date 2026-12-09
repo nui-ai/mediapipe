@@ -93,17 +93,20 @@ pub fn normalize_radians(angle: f32) -> f32 {
     (angle - tau * ((angle + pi) / tau).floor()) as f32
 }
 
-/// Filters overlapping regions with priority for the later retained regions.
-pub fn merge_regions(
-    detected: impl IntoIterator<Item = TrackingRect>,
-    retained: &[TrackingRect],
-) -> Vec<TrackingRect> {
-    let mut regions: Vec<TrackingRect> = Vec::new();
-    for region in detected.into_iter().chain(retained.iter().copied()) {
-        let bounds = Bounds::from_center(region.center, region.size);
-        regions
-            .retain(|earlier| bounds.iou(Bounds::from_center(earlier.center, earlier.size)) <= 0.5);
-        regions.push(region);
+/// Removes earlier candidates that overlap a later candidate, keeping their data with the surviving rectangles.
+pub fn merge_regions<T>(
+    candidates: impl IntoIterator<Item = T>,
+    rect: impl Fn(&T) -> TrackingRect,
+) -> Vec<T> {
+    let mut regions = Vec::new();
+    for candidate in candidates {
+        let current = rect(&candidate);
+        let bounds = Bounds::from_center(current.center, current.size);
+        regions.retain(|earlier| {
+            let earlier = rect(earlier);
+            bounds.iou(Bounds::from_center(earlier.center, earlier.size)) <= 0.5
+        });
+        regions.push(candidate);
     }
     regions
 }

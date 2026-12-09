@@ -100,7 +100,10 @@ impl Tracker {
         } else {
             Vec::new()
         };
-        let regions = merge_regions(detected, &self.previous);
+        let regions = merge_regions(
+            detected.into_iter().chain(self.previous.iter().copied()),
+            |region| *region,
+        );
         let mut faces = Vec::new();
         for region in regions {
             if let Some(face) = self.infer(image, region, dimensions)? {
