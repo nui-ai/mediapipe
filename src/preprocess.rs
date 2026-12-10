@@ -323,4 +323,33 @@ mod tests {
         let expected = [128.0, 48.0, 128.0].map(|value| value * (1.0 / 255.0));
         assert_eq!(output[offset..offset + 3], expected);
     }
+
+    #[test]
+    fn crop_upsamples_to_512_with_the_selected_border() {
+        let pixels = [16, 32, 48, 80, 96, 112, 144, 160, 176, 208, 224, 240];
+        let image = RgbImage::new(&pixels, 2, 2, 6).unwrap();
+        let region = Region {
+            center: [0.5; 2],
+            size: [2.0; 2],
+            rotation_radians: 0.0,
+        };
+        let side = 512;
+
+        for (border, expected_edge) in [
+            (Border::Zero, [8.0, 16.0, 24.0]),
+            (Border::Replicate, [16.0, 32.0, 48.0]),
+        ] {
+            let output = crop(&image, region, [side; 2], border, [0.0, 255.0]).unwrap();
+            assert_eq!(output.len(), side * side * 3);
+            let sample = |x, y| {
+                let offset = (y * side + x) * 3;
+                &output[offset..offset + 3]
+            };
+            // The center maps halfway between all four source pixels.
+            assert_eq!(sample(side / 2, side / 2), [112.0, 128.0, 144.0]);
+            assert_eq!(sample(3 * side / 4, 3 * side / 4), [208.0, 224.0, 240.0]);
+            // The left edge maps halfway outside the frame at the top source row.
+            assert_eq!(sample(0, side / 4), expected_edge);
+        }
+    }
 }
