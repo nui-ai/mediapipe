@@ -101,6 +101,7 @@ become unavailable.
 
 ## Tracking and geometry
 
+- [Hand landmark model architecture](docs/hand-landmark-model.md)
 - [Face detection, landmark inference, and region reuse](docs/face-tracking.md)
 - [Face landmark coordinates and pose](docs/face-landmark-geometry.md)
 - [Native runtime licenses and redistribution](native/LICENSES.md)
