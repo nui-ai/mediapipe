@@ -6,6 +6,10 @@ publish = false
 links = "nui_tflite"
 
 [features]
+# Builds the TensorFlow Lite shared library. The build script puts the library
+# and the hand and face models under one output directory and tells Cargo where
+# to find the library at link time.
+# For more details see native/README.md#building-the-linked-runtime-with-cargo
 bundled-runtime = []
 
 [dependencies]
