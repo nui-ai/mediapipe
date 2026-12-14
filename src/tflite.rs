@@ -13,15 +13,15 @@ const TFLITE_FLOAT32: c_int = 1;
 
 // Keep the exported C symbol names and signatures together.
 macro_rules! native_api {
-    ($(fn $name:ident($($param:ident: $argument:ty),*) $(-> $result:ty)?;)+) => {
+    ($($(#[$attribute:meta])* fn $name:ident($($param:ident: $argument:ty),*) $(-> $result:ty)?;)+) => {
         #[cfg(feature = "bundled-runtime")]
         unsafe extern "C" {
-            $(fn $name($($param: $argument),*) $(-> $result)?;)+
+            $($(#[$attribute])* fn $name($($param: $argument),*) $(-> $result)?;)+
         }
 
         #[allow(non_snake_case)]
         struct Api {
-            $($name: unsafe extern "C" fn($($argument),*) $(-> $result)?,)+
+            $($(#[$attribute])* $name: unsafe extern "C" fn($($argument),*) $(-> $result)?,)+
             _library: Option<Library>,
         }
 
@@ -34,16 +34,17 @@ macro_rules! native_api {
                 let library = unsafe { Library::new(resolved) }
                     .map_err(|error| format!("loading TFLite from {}: {error}", path.display()))?;
                 $(
+                    $(#[$attribute])*
                     let $name = *unsafe {
                         library.get::<unsafe extern "C" fn($($argument),*) $(-> $result)?>(stringify!($name).as_bytes())
                     }.map_err(|error| format!("loading {}: {error}", stringify!($name)))?;
                 )+
-                Ok(Self { $($name,)+ _library: Some(library) })
+                Ok(Self { $($(#[$attribute])* $name,)+ _library: Some(library) })
             }
 
             #[cfg(feature = "bundled-runtime")]
             fn linked() -> Self {
-                Self { $($name,)+ _library: None }
+                Self { $($(#[$attribute])* $name,)+ _library: None }
             }
         }
     };
@@ -51,6 +52,8 @@ macro_rules! native_api {
 
 native_api! {
     fn TfLiteVersion() -> *const c_char;
+    #[cfg(feature = "fine-tuning")]
+    fn TfLiteModelCreate(model_data: *const c_void, model_size: usize) -> *mut c_void;
     fn TfLiteModelCreateFromFile(path: *const c_char) -> *mut c_void;
     fn TfLiteModelDelete(model: *mut c_void);
     fn TfLiteInterpreterOptionsCreate() -> *mut c_void;
@@ -130,19 +133,41 @@ impl Runtime {
     ) -> Result<Model, String> {
         let path = CString::new(path.as_os_str().as_bytes())
             .map_err(|error| format!("invalid model path: {error}"))?;
+        let handle = unsafe { (self.0.TfLiteModelCreateFromFile)(path.as_ptr()) };
+        if handle.is_null() {
+            return Err(format!("opening TFLite model {:?} failed", path));
+        }
+        self.configure_model(handle, None, xnnpack_threads, attention)
+    }
+
+    /// Opens an in-memory FlatBuffer and keeps its allocation alive for the interpreter.
+    #[cfg(feature = "fine-tuning")]
+    pub(crate) fn open_bytes(&self, bytes: Vec<u8>, xnnpack_threads: i32) -> Result<Model, String> {
+        let handle = unsafe { (self.0.TfLiteModelCreate)(bytes.as_ptr().cast(), bytes.len()) };
+        if handle.is_null() {
+            return Err("opening in-memory TFLite model failed".to_owned());
+        }
+        self.configure_model(handle, Some(bytes), xnnpack_threads, false)
+    }
+
+    /// Attaches the delegate and allocates tensors for a newly opened model.
+    fn configure_model(
+        &self,
+        handle: *mut c_void,
+        bytes: Option<Vec<u8>>,
+        xnnpack_threads: i32,
+        attention: bool,
+    ) -> Result<Model, String> {
         let api = &self.0;
         // Each handle is recorded immediately so early returns drop initialized resources.
         let mut model = Model {
             api: Arc::clone(api),
-            model: ptr::null_mut(),
+            model: handle,
             delegate: ptr::null_mut(),
             interpreter: ptr::null_mut(),
+            _bytes: bytes,
         };
         unsafe {
-            model.model = (api.TfLiteModelCreateFromFile)(path.as_ptr());
-            if model.model.is_null() {
-                return Err(format!("opening TFLite model {:?} failed", path));
-            }
             model.delegate = (api.nui_tflite_create_xnnpack)(xnnpack_threads);
             if model.delegate.is_null() {
                 return Err("creating the XNNPACK delegate failed".to_owned());
@@ -185,6 +210,7 @@ pub struct Model {
     model: *mut c_void,
     delegate: *mut c_void,
     interpreter: *mut c_void,
+    _bytes: Option<Vec<u8>>,
 }
 
 // The pinned CPU interpreter and XNNPACK delegate can move between threads. A Model owns

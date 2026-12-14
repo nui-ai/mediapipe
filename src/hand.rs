@@ -4,6 +4,8 @@
 //! and state owned by each tracker.
 
 mod palm;
+#[cfg(feature = "fine-tuning")]
+pub mod fine_tuning;
 
 use palm::validate_palm_detection_threshold;
 pub use palm::{PalmDetection, PalmDetector};
@@ -11,7 +13,7 @@ use std::f32::consts::FRAC_PI_2;
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-use crate::preprocess::{Border, RgbImage, crop};
+use crate::preprocess::{Border, Region, RgbImage, crop};
 pub use crate::roi::TrackingRect as HandRect;
 use crate::roi::{merge_regions, normalize_radians, rotation_between};
 use crate::tflite::{Model, Runtime};
@@ -177,6 +179,23 @@ pub struct LandmarkModel {
     model: Model,
 }
 
+/// Image tensor and geometry shared by inference and the frozen training prefix.
+struct LandmarkCrop {
+    input: Vec<f32>,
+    pixels: Region,
+    padding: [f32; 2],
+}
+
+impl LandmarkCrop {
+    /// Samples the rotated rectangle into the model's square RGB input.
+    fn sample(image: &RgbImage<'_>, region: HandRect, dimensions: [f32; 2]) -> Result<Self, String> {
+        let shape = [LANDMARK_SIDE; 2];
+        let (pixels, padding) = region.in_pixels(dimensions).letterboxed(shape);
+        let input = crop(image, pixels, shape, Border::Replicate, [0.0, 1.0])?;
+        Ok(Self { input, pixels, padding })
+    }
+}
+
 impl LandmarkModel {
     /// Loads the hand landmark model from the asset root for reuse across calls.
     pub fn new(runtime: &Runtime, assets: &Path) -> Result<Self, String> {
@@ -221,10 +240,21 @@ impl LandmarkModel {
         dimensions: [f32; 2],
         hand_presence_confidence_threshold: f32,
     ) -> Result<Option<Hand>, String> {
-        let shape = [LANDMARK_SIDE; 2];
-        let (pixels, padding) = region.in_pixels(dimensions).letterboxed(shape);
-        let input = crop(image, pixels, shape, Border::Replicate, [0.0, 1.0])?;
-        let outputs = self.model.invoke(&input)?;
+        let crop = LandmarkCrop::sample(image, region, dimensions)?;
+        self.infer_prepared(&crop, region, landmark_input_source, dimensions, hand_presence_confidence_threshold)
+    }
+
+    /// Invokes the model and applies the prepared crop's viewport and metric transforms.
+    fn infer_prepared(
+        &mut self,
+        crop: &LandmarkCrop,
+        region: HandRect,
+        landmark_input_source: LandmarkInputSource,
+        dimensions: [f32; 2],
+        hand_presence_confidence_threshold: f32,
+    ) -> Result<Option<Hand>, String> {
+        let LandmarkCrop { input, pixels, padding } = crop;
+        let outputs = self.model.invoke(input)?;
         let [viewport, presence, handedness, object] = outputs.as_slice() else {
             return Err("expected four hand landmark output tensors".to_owned());
         };
