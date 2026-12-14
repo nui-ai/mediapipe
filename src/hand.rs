@@ -204,6 +204,11 @@ impl LandmarkModel {
         })
     }
 
+    /// Opens a complete hand-landmark TFLite model from its serialized bytes.
+    pub fn from_tflite_bytes(runtime: &Runtime, model: Vec<u8>) -> Result<Self, String> {
+        Ok(Self { model: runtime.open_bytes(model, 1)? })
+    }
+
     /// Runs the same landmark stage as [`Tracker`] on a caller-selected crop.
     ///
     /// Supply the full decoded RGB8 image and a rotated rectangle encoded as a

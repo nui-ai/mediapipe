@@ -22,6 +22,11 @@ impl ModelFile {
         Self::locate(bytes).ok_or_else(|| INVALID_MODEL.to_owned())
     }
 
+    /// Borrows the exact input file used to initialize both training and inference.
+    pub(super) fn original_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// Returns a graph ending at the input to the final depthwise convolution.
     pub(super) fn frozen_prefix(&self) -> Vec<u8> {
         let mut bytes = self.bytes.clone();

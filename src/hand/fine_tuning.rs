@@ -17,23 +17,29 @@ use crate::{
 
 pub use self::angles::{AngleStatistics, ReferencePose};
 use self::model_file::ModelFile;
-use super::{HandRect, LANDMARK_COUNT, LandmarkCrop, LandmarkInputSource, LandmarkModel};
+use super::{Hand, HandRect, LANDMARK_COUNT, LandmarkCrop, LandmarkInputSource, LandmarkModel};
 
 const CHANNELS: i64 = 1152;
 const SIDE: i64 = 7;
 const COORDINATES: i64 = 3 * LANDMARK_COUNT as i64;
 const XYZ_SCALE_METERS: f64 = 0.1;
 
-/// Holds a crop's fixed features and original metric landmarks in the raw model frame.
+/// Holds a crop's fixed features and the original hand prediction used to prepare it.
 pub struct TrainingCrop {
     features: Tensor,
     original_landmarks: [[f32; 3]; LANDMARK_COUNT],
+    original_prediction: Hand,
 }
 
 impl TrainingCrop {
-    /// Borrows the original metric landmarks for measuring the verified target pose.
+    /// Borrows the original metric landmarks in the crop frame used for training.
     pub fn original_landmarks(&self) -> &[[f32; 3]; LANDMARK_COUNT] {
         &self.original_landmarks
+    }
+
+    /// Borrows the original inference result in the same coordinate frames as hand tracking.
+    pub fn original_prediction(&self) -> &Hand {
+        &self.original_prediction
     }
 }
 
@@ -140,6 +146,7 @@ impl FineTuner {
         Ok(TrainingCrop {
             features: self.features(&crop.input)?,
             original_landmarks,
+            original_prediction: hand,
         })
     }
 
@@ -217,8 +224,18 @@ impl FineTuner {
             .view([-1, LANDMARK_COUNT as i64, 3])
     }
 
+    /// Borrows the complete landmark model from before any training updates.
+    pub fn original_tflite(&self) -> &[u8] {
+        self.model.original_bytes()
+    }
+
     /// Opens a complete TFLite inference model using the current float16 export of the trained weights.
     pub fn inference_model(&self, runtime: &Runtime) -> Result<LandmarkModel, String> {
+        LandmarkModel::from_tflite_bytes(runtime, self.export_tflite()?)
+    }
+
+    /// Returns the complete landmark model with the current trained weights exported as float16.
+    pub fn export_tflite(&self) -> Result<Vec<u8>, String> {
         let parameters = [
             self.depthwise_weight.permute([1, 2, 3, 0]).reshape([-1]),
             self.depthwise_bias.reshape([-1]),
@@ -227,8 +244,7 @@ impl FineTuner {
         ]
         .map(|tensor| Vec::<f32>::try_from(&tensor).map_err(|error| error.to_string()));
         let [a, b, c, d] = parameters;
-        let model = runtime.open_bytes(self.model.with_weights([a?, b?, c?, d?])?, 1)?;
-        Ok(LandmarkModel { model })
+        self.model.with_weights([a?, b?, c?, d?])
     }
 }
 

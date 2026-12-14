@@ -52,7 +52,6 @@ macro_rules! native_api {
 
 native_api! {
     fn TfLiteVersion() -> *const c_char;
-    #[cfg(feature = "fine-tuning")]
     fn TfLiteModelCreate(model_data: *const c_void, model_size: usize) -> *mut c_void;
     fn TfLiteModelCreateFromFile(path: *const c_char) -> *mut c_void;
     fn TfLiteModelDelete(model: *mut c_void);
@@ -141,7 +140,6 @@ impl Runtime {
     }
 
     /// Opens an in-memory FlatBuffer and keeps its allocation alive for the interpreter.
-    #[cfg(feature = "fine-tuning")]
     pub(crate) fn open_bytes(&self, bytes: Vec<u8>, xnnpack_threads: i32) -> Result<Model, String> {
         let handle = unsafe { (self.0.TfLiteModelCreate)(bytes.as_ptr().cast(), bytes.len()) };
         if handle.is_null() {
