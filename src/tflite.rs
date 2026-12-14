@@ -217,6 +217,27 @@ pub struct Model {
 unsafe impl Send for Model {}
 
 impl Model {
+    /// Checks the allocated model's float32 tensor lengths without running inference.
+    pub(crate) fn validate_io_lengths(&self, input_len: usize, output_lengths: &[usize]) -> Result<(), String> {
+        let api = &self.api;
+        unsafe {
+            let input = (api.TfLiteInterpreterGetInputTensor)(self.interpreter, 0);
+            if float_tensor_bytes(api, input)? / size_of::<f32>() != input_len {
+                return Err(format!("expected a TFLite input tensor with {input_len} floats"));
+            }
+            if (api.TfLiteInterpreterGetOutputTensorCount)(self.interpreter) as usize != output_lengths.len() {
+                return Err(format!("expected {} TFLite output tensors", output_lengths.len()));
+            }
+            for (index, &length) in output_lengths.iter().enumerate() {
+                let output = (api.TfLiteInterpreterGetOutputTensor)(self.interpreter, index as i32);
+                if float_tensor_bytes(api, output)? / size_of::<f32>() != length {
+                    return Err(format!("expected TFLite output tensor {index} to contain {length} floats"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Runs the interpreter on one flattened input tensor and copies the outputs in model order.
     pub fn invoke(&mut self, input: &[f32]) -> Result<Vec<Vec<f32>>, String> {
         let api = &self.api;

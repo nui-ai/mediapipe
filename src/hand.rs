@@ -11,7 +11,10 @@ use palm::validate_palm_detection_threshold;
 pub use palm::{PalmDetection, PalmDetector};
 use std::f32::consts::FRAC_PI_2;
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "fine-tuning")]
+use std::time::{Duration, Instant};
 
 use crate::preprocess::{Border, Region, RgbImage, crop};
 pub use crate::roi::TrackingRect as HandRect;
@@ -88,12 +91,26 @@ impl Tracker {
     /// `max_hands` caps the results from a palm detector pass. It also sets how many
     /// tracking rectangles the tracker needs before it can skip palm detection.
     pub fn new(runtime: &Runtime, assets: &Path, max_hands: usize) -> Result<Self, String> {
+        Self::with_landmark_model(runtime, assets, max_hands, LandmarkModel::new(runtime, assets)?)
+    }
+
+    /// Starts a fresh tracker with a supplied landmark interpreter and the palm detector from the asset root.
+    /// Cloning the supplied model lets another caller reuse the same interpreter.
+    pub fn with_landmark_model(
+        runtime: &Runtime, assets: &Path, max_hands: usize, landmarks: LandmarkModel,
+    ) -> Result<Self, String> {
         Ok(Self {
             max_hands,
             detector: PalmDetector::with_runtime(runtime, assets)?,
-            landmarks: LandmarkModel::new(runtime, assets)?,
+            landmarks,
             previous: Vec::new(),
         })
+    }
+
+    /// Installs the next landmark interpreter and clears the tracking rectangles made by the preceding model.
+    pub fn set_landmark_model(&mut self, landmarks: LandmarkModel) {
+        self.landmarks = landmarks;
+        self.previous.clear();
     }
 
     /// Tracks hands with a minimum confidence of 0.5 for palm detections and hand presence.
@@ -129,7 +146,6 @@ impl Tracker {
     ) -> Result<FrameResult, String> {
         validate_palm_detection_threshold(palm_detection_confidence_threshold)?;
         validate_presence_threshold(hand_presence_confidence_threshold)?;
-        let dimensions = image.size().map(|side| side as f32);
         let detection_limit =
             NonZeroUsize::new(self.max_hands).filter(|limit| self.previous.len() < limit.get());
         let palm_detections = if let Some(limit) = detection_limit {
@@ -157,7 +173,6 @@ impl Tracker {
                 image,
                 region,
                 source,
-                dimensions,
                 hand_presence_confidence_threshold,
             )? {
                 hands.push(hand);
@@ -174,39 +189,70 @@ impl Tracker {
     }
 }
 
-/// Runs landmark inference independently on caller-selected crops using one loaded model.
+/// Runs landmark inference on caller-selected crops. Clones share one interpreter and serialize its invocations.
+#[derive(Clone)]
 pub struct LandmarkModel {
-    model: Model,
+    model: Arc<Mutex<Model>>,
 }
 
-/// Image tensor and geometry shared by inference and the frozen training prefix.
-struct LandmarkCrop {
+/// Elapsed crop sampling and inference times for one selected hand rectangle.
+#[cfg(feature = "fine-tuning")]
+pub struct LandmarkInferenceTimings {
+    /// Time spent sampling and normalizing the pixels into the model's input tensor.
+    pub cropping: Duration,
+    /// Time spent running the model, decoding its outputs, and projecting the landmarks.
+    pub inference: Duration,
+}
+
+/// A sampled hand-model input with the geometry needed to project its landmarks.
+pub struct LandmarkCrop {
     input: Vec<f32>,
+    region: HandRect,
+    dimensions: [f32; 2],
     pixels: Region,
     padding: [f32; 2],
 }
 
 impl LandmarkCrop {
-    /// Samples the rotated rectangle into the model's square RGB input.
-    fn sample(image: &RgbImage<'_>, region: HandRect, dimensions: [f32; 2]) -> Result<Self, String> {
+    /// Samples the rotated rectangle from a decoded RGB image into the model's square RGB input.
+    pub fn sample(image: &RgbImage<'_>, region: HandRect) -> Result<Self, String> {
+        let dimensions = image.size().map(|side| side as f32);
         let shape = [LANDMARK_SIDE; 2];
         let (pixels, padding) = region.in_pixels(dimensions).letterboxed(shape);
         let input = crop(image, pixels, shape, Border::Replicate, [0.0, 1.0])?;
-        Ok(Self { input, pixels, padding })
+        Ok(Self {
+            input,
+            region,
+            dimensions,
+            pixels,
+            padding,
+        })
+    }
+
+    /// Returns the heap capacity of the sampled input in bytes.
+    pub fn input_allocation_bytes(&self) -> usize {
+        self.input.capacity() * std::mem::size_of::<f32>()
     }
 }
 
 impl LandmarkModel {
+    /// Returns the production landmark model file that the asset-root constructor opens.
+    pub fn asset_path(assets: &Path) -> PathBuf {
+        assets.join(LANDMARK_MODEL)
+    }
+
     /// Loads the hand landmark model from the asset root for reuse across calls.
     pub fn new(runtime: &Runtime, assets: &Path) -> Result<Self, String> {
         Ok(Self {
-            model: runtime.open(&assets.join(LANDMARK_MODEL), 1, false)?,
+            model: Arc::new(Mutex::new(runtime.open(&Self::asset_path(assets), 1, false)?)),
         })
     }
 
-    /// Opens a complete hand-landmark TFLite model from its serialized bytes.
+    /// Opens a complete hand-landmark TFLite model from its serialized bytes and checks its tensor signature.
     pub fn from_tflite_bytes(runtime: &Runtime, model: Vec<u8>) -> Result<Self, String> {
-        Ok(Self { model: runtime.open_bytes(model, 1)? })
+        let model = runtime.open_bytes(model, 1)?;
+        model.validate_io_lengths(LANDMARK_SIDE * LANDMARK_SIDE * 3, &[LANDMARK_COUNT * 3, 1, 1, LANDMARK_COUNT * 3])?;
+        Ok(Self { model: Arc::new(Mutex::new(model)) })
     }
 
     /// Runs the same landmark stage as [`Tracker`] on a caller-selected crop.
@@ -231,9 +277,48 @@ impl LandmarkModel {
             image,
             region,
             LandmarkInputSource::CallerProvided,
-            image.size().map(|side| side as f32),
             hand_presence_confidence_threshold,
         )
+    }
+
+    /// Runs a caller's prepared crop and projects its landmarks using the original image geometry.
+    pub fn infer_from_prepared_crop(
+        &mut self,
+        crop: &LandmarkCrop,
+        hand_presence_confidence_threshold: f32,
+    ) -> Result<Option<Hand>, String> {
+        validate_presence_threshold(hand_presence_confidence_threshold)?;
+        self.infer_prepared(
+            crop,
+            LandmarkInputSource::CallerProvided,
+            hand_presence_confidence_threshold,
+        )
+    }
+
+    /// Runs the caller-selected crop while measuring sampling and inference separately.
+    #[cfg(feature = "fine-tuning")]
+    pub fn infer_from_convex_quadrilateral_with_timing(
+        &mut self,
+        image: &RgbImage<'_>,
+        region: HandRect,
+        hand_presence_confidence_threshold: f32,
+    ) -> Result<(Option<Hand>, LandmarkInferenceTimings), String> {
+        validate_presence_threshold(hand_presence_confidence_threshold)?;
+        let started = Instant::now();
+        let crop = LandmarkCrop::sample(image, region)?;
+        let cropped = Instant::now();
+        let hand = self.infer_prepared(
+            &crop,
+            LandmarkInputSource::CallerProvided,
+            hand_presence_confidence_threshold,
+        )?;
+        Ok((
+            hand,
+            LandmarkInferenceTimings {
+                cropping: cropped.duration_since(started),
+                inference: cropped.elapsed(),
+            },
+        ))
     }
 
     /// Samples the crop, decodes the model outputs, and derives the rectangle for continued tracking.
@@ -242,24 +327,31 @@ impl LandmarkModel {
         image: &RgbImage<'_>,
         region: HandRect,
         landmark_input_source: LandmarkInputSource,
-        dimensions: [f32; 2],
         hand_presence_confidence_threshold: f32,
     ) -> Result<Option<Hand>, String> {
-        let crop = LandmarkCrop::sample(image, region, dimensions)?;
-        self.infer_prepared(&crop, region, landmark_input_source, dimensions, hand_presence_confidence_threshold)
+        let crop = LandmarkCrop::sample(image, region)?;
+        self.infer_prepared(
+            &crop,
+            landmark_input_source,
+            hand_presence_confidence_threshold,
+        )
     }
 
     /// Invokes the model and applies the prepared crop's viewport and metric transforms.
     fn infer_prepared(
         &mut self,
         crop: &LandmarkCrop,
-        region: HandRect,
         landmark_input_source: LandmarkInputSource,
-        dimensions: [f32; 2],
         hand_presence_confidence_threshold: f32,
     ) -> Result<Option<Hand>, String> {
-        let LandmarkCrop { input, pixels, padding } = crop;
-        let outputs = self.model.invoke(input)?;
+        let LandmarkCrop {
+            input,
+            region,
+            dimensions,
+            pixels,
+            padding,
+        } = crop;
+        let outputs = self.model.lock().map_err(|_| "hand landmark interpreter is poisoned".to_owned())?.invoke(input)?;
         let [viewport, presence, handedness, object] = outputs.as_slice() else {
             return Err("expected four hand landmark output tensors".to_owned());
         };
@@ -294,10 +386,13 @@ impl LandmarkModel {
         let object_landmarks =
             read_points(object)?.map(|[x, y, z]| [cos * x - sin * y, sin * x + cos * y, z]);
         let rect_from_landmarks =
-            landmark_rect(&viewport_landmarks, dimensions).expanded(dimensions, 2.0, -0.1);
-        let [image_width, image_height] = dimensions;
+            landmark_rect(&viewport_landmarks, *dimensions).expanded(*dimensions, 2.0, -0.1);
+        let [image_width, image_height] = *dimensions;
         let landmark_input_rect = HandRect {
-            center: [pixels.center[0] / image_width, pixels.center[1] / image_height],
+            center: [
+                pixels.center[0] / image_width,
+                pixels.center[1] / image_height,
+            ],
             size: [pixels.size[0] / image_width, pixels.size[1] / image_height],
             rotation_radians: pixels.rotation_radians,
         };

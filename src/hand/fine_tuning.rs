@@ -17,7 +17,7 @@ use crate::{
 
 pub use self::angles::{AngleStatistics, ReferencePose};
 use self::model_file::ModelFile;
-use super::{Hand, HandRect, LANDMARK_COUNT, LandmarkCrop, LandmarkInputSource, LandmarkModel};
+use super::{Hand, HandRect, LANDMARK_COUNT, LandmarkCrop, LandmarkModel};
 
 const CHANNELS: i64 = 1152;
 const SIDE: i64 = 7;
@@ -71,13 +71,34 @@ pub struct CropPreparer {
 }
 
 impl CropPreparer {
+    /// Predicts the original landmarks for a crop that will only be evaluated.
+    pub fn infer_original(
+        &mut self,
+        image: &RgbImage<'_>,
+        region: HandRect,
+    ) -> Result<Hand, String> {
+        self.infer_original_from_crop(&LandmarkCrop::sample(image, region)?)
+    }
+
+    /// Predicts the original landmarks using an already sampled crop.
+    pub fn infer_original_from_crop(&mut self, crop: &LandmarkCrop) -> Result<Hand, String> {
+        self.original
+            .infer_from_prepared_crop(crop, 0.0)?
+            .ok_or_else(|| "a selected crop must have a usable landmark inference".to_owned())
+    }
+
     /// Samples a selected rectangle once for both original inference and feature extraction.
     pub fn prepare(
         &mut self,
         image: &RgbImage<'_>,
         region: HandRect,
     ) -> Result<TrainingCrop, String> {
-        prepare_crop(&mut self.original, &mut self.prefix, image, region)
+        self.prepare_from_crop(&LandmarkCrop::sample(image, region)?)
+    }
+
+    /// Extracts the original prediction and frozen features from an already sampled crop.
+    pub fn prepare_from_crop(&mut self, crop: &LandmarkCrop) -> Result<TrainingCrop, String> {
+        prepare_crop(&mut self.original, &mut self.prefix, crop)
     }
 }
 
@@ -149,7 +170,11 @@ impl FineTuner {
         image: &RgbImage<'_>,
         region: HandRect,
     ) -> Result<TrainingCrop, String> {
-        prepare_crop(original, self.prefix()?, image, region)
+        prepare_crop(
+            original,
+            self.prefix()?,
+            &LandmarkCrop::sample(image, region)?,
+        )
     }
 
     /// Applies one weighted XYZ or angle loss per crop and updates the trainable layers.
@@ -242,25 +267,16 @@ impl FineTuner {
     }
 }
 
-/// Samples one crop and hands its pixels to both interpreters.
+/// Feeds the sampled crop to both interpreters.
 fn prepare_crop(
     original: &mut LandmarkModel,
     prefix: &mut Model,
-    image: &RgbImage<'_>,
-    region: HandRect,
+    crop: &LandmarkCrop,
 ) -> Result<TrainingCrop, String> {
-    let dimensions = image.size().map(|side| side as f32);
-    let crop = LandmarkCrop::sample(image, region, dimensions)?;
     let hand = original
-        .infer_prepared(
-            &crop,
-            region,
-            LandmarkInputSource::CallerProvided,
-            dimensions,
-            0.0,
-        )?
+        .infer_from_prepared_crop(crop, 0.0)?
         .ok_or_else(|| "a selected crop must have a usable landmark inference".to_owned())?;
-    let (sin, cos) = (-region.rotation_radians).sin_cos();
+    let (sin, cos) = (-crop.region.rotation_radians).sin_cos();
     // The 3D head is trained in the crop frame, before viewport roll is restored.
     let original_landmarks = hand
         .object_landmarks
@@ -352,8 +368,8 @@ mod tests {
             update_error < 0.00002,
             "raw XYZ error after update: {update_error:e}"
         );
-        let mut exported = trainer.inference_model(&runtime).unwrap();
-        let [_, _, _, metric] = exported.model.invoke(&crop).unwrap().try_into().unwrap();
+        let exported = trainer.inference_model(&runtime).unwrap();
+        let [_, _, _, metric] = exported.model.lock().unwrap().invoke(&crop).unwrap().try_into().unwrap();
         let export_error = metric.into_iter().zip(&expected[2 * COORDINATES as usize..])
             .map(|(actual, expected)| (actual - expected).abs()).fold(0.0_f32, f32::max);
         assert!(export_error < 0.00002, "exported raw XYZ error: {export_error:e}");
