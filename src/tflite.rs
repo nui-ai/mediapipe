@@ -88,6 +88,7 @@ pub struct Provenance {
 }
 
 /// Shares one loaded native library among model interpreters.
+#[derive(Clone)]
 pub struct Runtime(Arc<Api>);
 
 impl Runtime {

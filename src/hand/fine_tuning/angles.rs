@@ -121,6 +121,18 @@ impl ReferencePose {
         &self.angles
     }
 
+    /// Averages the absolute difference from each reference angle in degrees for one hand.
+    pub fn mean_absolute_angle_error_degrees(
+        &self,
+        landmarks: &[[f32; 3]; LANDMARK_COUNT],
+    ) -> Result<f64, String> {
+        let mut error = 0.0;
+        for (&angle, reference) in ANGLES.iter().zip(&self.angles) {
+            error += (measure_angle(angle, landmarks)? - reference.mean_degrees).abs();
+        }
+        Ok(error / ANGLES.len() as f64)
+    }
+
     /// Returns a differentiable rotation-invariant mean squared cosine error for each crop.
     pub(super) fn errors(&self, points: &Tensor) -> Tensor {
         let indices = |select: &dyn Fn(&SegmentAngle) -> i64| {
@@ -161,7 +173,7 @@ fn measure_angle(angle: SegmentAngle, points: &[[f32; 3]; LANDMARK_COUNT]) -> Re
     let denominator = a.norm() * b.norm();
     if !(denominator.is_finite() && denominator > 0.0) {
         return Err(format!(
-            "reference has a zero-length or non-finite segment for {}",
+            "landmarks have a zero-length or non-finite segment for {}",
             angle.name
         ));
     }

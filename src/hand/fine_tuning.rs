@@ -64,10 +64,28 @@ pub fn set_cpu_threads(threads: std::num::NonZeroU16) {
     tch::set_num_threads(i32::from(threads.get()));
 }
 
+/// Prepares training crops through a pair of single-threaded TFLite interpreters.
+pub struct CropPreparer {
+    original: LandmarkModel,
+    prefix: Model,
+}
+
+impl CropPreparer {
+    /// Samples a selected rectangle once for both original inference and feature extraction.
+    pub fn prepare(
+        &mut self,
+        image: &RgbImage<'_>,
+        region: HandRect,
+    ) -> Result<TrainingCrop, String> {
+        prepare_crop(&mut self.original, &mut self.prefix, image, region)
+    }
+}
+
 /// Runs the frozen layers in TFLite and trains the two remaining layers in LibTorch.
 pub struct FineTuner {
+    runtime: Runtime,
     model: ModelFile,
-    prefix: Model,
+    prefix: Option<Model>,
     depthwise_weight: Tensor,
     depthwise_bias: Tensor,
     head_weight: Tensor,
@@ -85,7 +103,6 @@ impl FineTuner {
         let bytes =
             std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))?;
         let model = ModelFile::new(bytes)?;
-        let prefix = runtime.open_bytes(model.frozen_prefix(), 1)?;
         let [depthwise_weight, depthwise_bias, head_weight, head_bias] = model.weights();
         let variables = nn::VarStore::new(Device::Cpu);
         let root = variables.root();
@@ -103,13 +120,25 @@ impl FineTuner {
             .build(&variables, learning_rate)
             .map_err(|error| error.to_string())?;
         Ok(Self {
+            runtime: runtime.clone(),
             model,
-            prefix,
+            prefix: None,
             depthwise_weight,
             depthwise_bias,
             head_weight,
             head_bias,
             optimizer,
+        })
+    }
+
+    /// Opens independent interpreters for a worker preparing crops from the bundled checkpoint.
+    pub fn crop_preparer(&self) -> Result<CropPreparer, String> {
+        Ok(CropPreparer {
+            original: LandmarkModel::from_tflite_bytes(
+                &self.runtime,
+                self.original_tflite().to_vec(),
+            )?,
+            prefix: self.runtime.open_bytes(self.model.frozen_prefix(), 1)?,
         })
     }
 
@@ -120,34 +149,7 @@ impl FineTuner {
         image: &RgbImage<'_>,
         region: HandRect,
     ) -> Result<TrainingCrop, String> {
-        let dimensions = image.size().map(|side| side as f32);
-        let crop = LandmarkCrop::sample(image, region, dimensions)?;
-        let hand = original
-            .infer_prepared(
-                &crop,
-                region,
-                LandmarkInputSource::CallerProvided,
-                dimensions,
-                0.0,
-            )?
-            .ok_or_else(|| "a selected crop must have a usable landmark inference".to_owned())?;
-        let (sin, cos) = (-region.rotation_radians).sin_cos();
-        // The 3D head is trained in the crop frame, before viewport roll is restored.
-        let original_landmarks = hand
-            .object_landmarks
-            .map(|[x, y, z]| [cos * x - sin * y, sin * x + cos * y, z]);
-        if !original_landmarks
-            .iter()
-            .flatten()
-            .all(|value| value.is_finite())
-        {
-            return Err("original inference returned a non-finite metric landmark".to_owned());
-        }
-        Ok(TrainingCrop {
-            features: self.features(&crop.input)?,
-            original_landmarks,
-            original_prediction: hand,
-        })
+        prepare_crop(original, self.prefix()?, image, region)
     }
 
     /// Applies one weighted XYZ or angle loss per crop and updates the trainable layers.
@@ -192,19 +194,11 @@ impl FineTuner {
         Ok(value)
     }
 
-    /// Extracts one fixed feature tensor before the final depthwise convolution.
-    fn features(&mut self, crop: &[f32]) -> Result<Tensor, String> {
-        let [features] = self
-            .prefix
-            .invoke(crop)?
-            .try_into()
-            .map_err(|_| "expected one frozen feature output".to_owned())?;
-        if features.len() != (SIDE * SIDE * CHANNELS) as usize {
-            return Err("unexpected shape of the frozen feature output".to_owned());
+    fn prefix(&mut self) -> Result<&mut Model, String> {
+        match &mut self.prefix {
+            Some(prefix) => Ok(prefix),
+            slot @ None => Ok(slot.insert(self.runtime.open_bytes(self.model.frozen_prefix(), 1)?)),
         }
-        Ok(Tensor::from_slice(&features)
-            .view([1, SIDE, SIDE, CHANNELS])
-            .permute([0, 3, 1, 2]))
     }
 
     /// Returns raw metric XYZ in the crop coordinate frame.
@@ -248,6 +242,57 @@ impl FineTuner {
     }
 }
 
+/// Samples one crop and hands its pixels to both interpreters.
+fn prepare_crop(
+    original: &mut LandmarkModel,
+    prefix: &mut Model,
+    image: &RgbImage<'_>,
+    region: HandRect,
+) -> Result<TrainingCrop, String> {
+    let dimensions = image.size().map(|side| side as f32);
+    let crop = LandmarkCrop::sample(image, region, dimensions)?;
+    let hand = original
+        .infer_prepared(
+            &crop,
+            region,
+            LandmarkInputSource::CallerProvided,
+            dimensions,
+            0.0,
+        )?
+        .ok_or_else(|| "a selected crop must have a usable landmark inference".to_owned())?;
+    let (sin, cos) = (-region.rotation_radians).sin_cos();
+    // The 3D head is trained in the crop frame, before viewport roll is restored.
+    let original_landmarks = hand
+        .object_landmarks
+        .map(|[x, y, z]| [cos * x - sin * y, sin * x + cos * y, z]);
+    if !original_landmarks
+        .iter()
+        .flatten()
+        .all(|value| value.is_finite())
+    {
+        return Err("original inference returned a non-finite metric landmark".to_owned());
+    }
+    Ok(TrainingCrop {
+        features: crop_features(prefix, &crop.input)?,
+        original_landmarks,
+        original_prediction: hand,
+    })
+}
+
+/// Extracts one fixed feature tensor before the final depthwise convolution.
+fn crop_features(prefix: &mut Model, crop: &[f32]) -> Result<Tensor, String> {
+    let [features] = prefix
+        .invoke(crop)?
+        .try_into()
+        .map_err(|_| "expected one frozen feature output".to_owned())?;
+    if features.len() != (SIDE * SIDE * CHANNELS) as usize {
+        return Err("unexpected shape of the frozen feature output".to_owned());
+    }
+    Ok(Tensor::from_slice(&features)
+        .view([1, SIDE, SIDE, CHANNELS])
+        .permute([0, 3, 1, 2]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,7 +320,7 @@ mod tests {
         let crop: Vec<_> = (0..224 * 224 * 3)
             .map(|i| ((i * 37 + i / 79) % 256) as f32 / 255.0)
             .collect();
-        let features = trainer.features(&crop).unwrap();
+        let features = crop_features(trainer.prefix().unwrap(), &crop).unwrap();
         // Generated with the full Python benchmark model, AdamW defaults, and the same crop.
         // The third group rounds only the two updated layers to the export's float16 format.
         let expected: Vec<f32> = include_str!("../../testdata/hand_fine_tuning_python_parity.txt")
