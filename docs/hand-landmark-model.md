@@ -41,10 +41,18 @@ Nine blocks add their input to the projected output through a skip connection.
 | 14-pixel stage | 14 × 14 × 80 | 3 blocks, 3 × 3 depthwise kernels | 195,840 |
 | 14-pixel stage | 14 × 14 × 112 | 3 blocks, 5 × 5 depthwise kernels | 442,800 |
 | 7-pixel stage | 7 × 7 × 192 | 4 blocks, 5 × 5 depthwise kernels | 1,643,616 |
-| Final convolutions | 7 × 7 × 1,152 | 1 × 1 channel expansion, then 3 × 3 depthwise convolution | 233,856 |
+| Final channel expansion | 7 × 7 × 1,152 | 1 × 1 convolution from 192 to 1,152 channels, followed by ReLU6 | 222,336 |
+| Final depthwise convolution | 7 × 7 × 1,152 | One 3 × 3 filter and one bias per channel, followed by ReLU6 | 11,520 |
 | Global average pool | 1,152 | Averages each channel over the 7 × 7 grid | 0 |
-| Output heads | 63, 1, 1, 63 | Four separate linear layers | 147,584 |
+| Screen landmark head | 63 | Fully connected regression layer for 21 XYZ triples in crop coordinates | 72,639 |
+| Hand presence head | 1 | Fully connected binary classifier followed by sigmoid | 1,153 |
+| Handedness head | 1 | Fully connected binary classifier followed by sigmoid | 1,153 |
+| Metric landmark head | 63 | Fully connected regression layer for 21 XYZ triples in metric hand coordinates | 72,639 |
 | **Total** | | | **2,715,680** |
+
+All four heads take the same 1,152 pooled features as input. Fine-tuning updates
+the final depthwise convolution and the metric landmark head.
+[Fine-tuning implementation](../src/hand/fine_tuning.rs)
 
 The counts come from decoding the bundled checkpoint with `flatc` and summing
 the sizes of the convolution and linear weight and bias tensors, including zero
