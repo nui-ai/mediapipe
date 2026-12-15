@@ -1,4 +1,4 @@
-//! Fine-tunes the last depthwise convolution and metric head of MediaPipe Full on CPU.
+//! Fine-tunes the metric landmark output of MediaPipe Full on CPU.
 
 mod angles;
 mod model_file;
@@ -102,7 +102,18 @@ impl CropPreparer {
     }
 }
 
-/// Runs the frozen layers in TFLite and trains the two remaining layers in LibTorch.
+/// Selects which layers receive optimizer updates during fine-tuning.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrainingArchitecture {
+    /// Trains the metric landmark head while freezing the shared depthwise convolution.
+    MetricHeadOnly,
+    /// Trains the final shared depthwise convolution while freezing the metric landmark head.
+    DepthwiseOnly,
+    /// Trains the final shared depthwise convolution and the metric landmark head.
+    DepthwiseAndMetricHead,
+}
+
+/// Extracts fixed features in TFLite and trains the selected layers in LibTorch.
 pub struct FineTuner {
     runtime: Runtime,
     model: ModelFile,
@@ -115,8 +126,18 @@ pub struct FineTuner {
 }
 
 impl FineTuner {
-    /// Loads the exact bundled graph, using a fresh AdamW state for the two trainable layers.
+    /// Loads the bundled graph for training the final depthwise convolution and metric landmark head.
     pub fn new(runtime: &Runtime, assets: &Path, learning_rate: f64) -> Result<Self, String> {
+        Self::with_architecture(runtime, assets, learning_rate, TrainingArchitecture::DepthwiseAndMetricHead)
+    }
+
+    /// Loads the bundled graph and initializes AdamW for the selected trainable layers.
+    pub fn with_architecture(
+        runtime: &Runtime,
+        assets: &Path,
+        learning_rate: f64,
+        architecture: TrainingArchitecture,
+    ) -> Result<Self, String> {
         if !learning_rate.is_finite() || learning_rate <= 0.0 {
             return Err("learning rate must be positive and finite".to_owned());
         }
@@ -127,16 +148,16 @@ impl FineTuner {
         let [depthwise_weight, depthwise_bias, head_weight, head_bias] = model.weights();
         let variables = nn::VarStore::new(Device::Cpu);
         let root = variables.root();
-        let filters = Tensor::from_slice(&depthwise_weight)
-            .view([1, 3, 3, CHANNELS])
-            .permute([3, 0, 1, 2]);
-        let depthwise_weight = root.var_copy("depthwise_weight", &filters);
-        let depthwise_bias = root.var_copy("depthwise_bias", &Tensor::from_slice(&depthwise_bias));
-        let head_weight = root.var_copy(
-            "head_weight",
-            &Tensor::from_slice(&head_weight).view([COORDINATES, CHANNELS]),
-        );
-        let head_bias = root.var_copy("head_bias", &Tensor::from_slice(&head_bias));
+        let (train_depthwise, train_head) = match architecture {
+            TrainingArchitecture::MetricHeadOnly => (false, true),
+            TrainingArchitecture::DepthwiseOnly => (true, false),
+            TrainingArchitecture::DepthwiseAndMetricHead => (true, true),
+        };
+        let filters = Tensor::from_slice(&depthwise_weight).view([1, 3, 3, CHANNELS]).permute([3, 0, 1, 2]).contiguous();
+        let depthwise_weight = root.add("depthwise_weight", filters, train_depthwise);
+        let depthwise_bias = root.add("depthwise_bias", Tensor::from_slice(&depthwise_bias), train_depthwise);
+        let head_weight = root.add("head_weight", Tensor::from_slice(&head_weight).view([COORDINATES, CHANNELS]), train_head);
+        let head_bias = root.add("head_bias", Tensor::from_slice(&head_bias), train_head);
         let optimizer = nn::AdamW::default()
             .build(&variables, learning_rate)
             .map_err(|error| error.to_string())?;
@@ -313,6 +334,34 @@ fn crop_features(prefix: &mut Model, crop: &[f32]) -> Result<Tensor, String> {
 mod tests {
     use super::*;
     use tch::Reduction;
+
+    /// Checks that each single-layer architecture updates only its selected layer in the exported model.
+    #[cfg(feature = "bundled-runtime")]
+    #[test]
+    fn single_layer_training_exports_only_the_selected_updates() {
+        let runtime = Runtime::linked();
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let features = Tensor::ones([1, CHANNELS, SIDE, SIDE], (Kind::Float, Device::Cpu));
+        for (architecture, expected_updates) in [
+            (TrainingArchitecture::MetricHeadOnly, [false, false, true, true]),
+            (TrainingArchitecture::DepthwiseOnly, [true, true, false, false]),
+        ] {
+            let mut trainer = FineTuner::with_architecture(&runtime, assets, 0.001, architecture).unwrap();
+            let prediction = trainer.forward(&features);
+            let target = prediction.detach() + 0.01;
+            trainer.optimizer.backward_step(&prediction.mse_loss(&target, Reduction::Mean));
+
+            let [original_filters, original_depthwise_bias, original_head, original_head_bias] = trainer.model.weights();
+            let [filters, depthwise_bias, head, head_bias] = ModelFile::new(trainer.export_tflite().unwrap()).unwrap().weights();
+            let updated = [
+                filters != original_filters,
+                depthwise_bias != original_depthwise_bias,
+                head != original_head,
+                head_bias != original_head_bias,
+            ];
+            assert_eq!(updated, expected_updates, "exported parameter updates for {architecture:?}");
+        }
+    }
 
     /// Checks the unchanged graph and one optimizer update against the earlier Python reconstruction.
     #[test]

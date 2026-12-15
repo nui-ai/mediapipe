@@ -1,4 +1,4 @@
-//! Reads and edits the two trainable layers in the bundled hand model's FlatBuffer.
+//! Reads and edits the metric head and final depthwise convolution in the bundled hand model's FlatBuffer.
 
 use std::ops::Range;
 

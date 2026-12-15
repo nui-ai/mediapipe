@@ -50,8 +50,9 @@ Nine blocks add their input to the projected output through a skip connection.
 | Metric landmark head | 63 | Fully connected regression layer for 21 XYZ triples in metric hand coordinates | 72,639 |
 | **Total** | | | **2,715,680** |
 
-All four heads take the same 1,152 pooled features as input. Fine-tuning updates
-the final depthwise convolution and the metric landmark head.
+All four heads take the same 1,152 pooled features as input. Fine-tuning may currently
+update the metric landmark head, the final shared depthwise convolution, or both.
+Updating the shared convolution can change the inputs to all four heads.
 [Fine-tuning implementation](../src/hand/fine_tuning.rs)
 
 The counts come from decoding the bundled checkpoint with `flatc` and summing
