@@ -7,7 +7,8 @@
 #include "tensorflow/lite/c/c_api_experimental.h"
 #include "tensorflow/lite/delegates/xnnpack/xnnpack_delegate.h"
 
-// TFLite owns copies of the registrations and invokes the existing C++ kernels.
+// Register the three custom operators required by the Attention face landmark model.
+// TensorFlow Lite owns copies of the registrations and invokes the C++ kernels.
 extern "C" void nui_tflite_register_attention_ops(
     TfLiteInterpreterOptions* options) {
   namespace ops = hand_tracking_mp_lean::tflite_operations;
@@ -21,7 +22,7 @@ extern "C" void nui_tflite_register_attention_ops(
       options, "TransformLandmarks", ops::RegisterTransformLandmarksV2(), 2, 2);
 }
 
-// Keep the version-specific delegate options layout on the native side.
+// Initialize delegate options here so Rust can pass only the thread count.
 extern "C" TfLiteDelegate* nui_tflite_create_xnnpack(int32_t threads) {
   auto options = TfLiteXNNPackDelegateOptionsDefault();
   options.num_threads = threads;

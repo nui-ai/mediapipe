@@ -1,3 +1,6 @@
+//! Builds the TensorFlow Lite shared library and copies it and the tracking assets into
+//! `tracking_bundle/` under Cargo's build-output directory (`OUT_DIR`).
+
 use std::env;
 use std::fs;
 use std::io;
@@ -6,9 +9,9 @@ use std::process::Command;
 
 use super::METADATA_FILE;
 
-// See native/README.md for build instructions and
+// See tflite-runtime/README.md for build instructions and
 // docs/c-cpp-build-requirement-options-going-forward.md for the pin and replacement options.
-const RUNTIME_PROJECT: &str = "native";
+const RUNTIME_PROJECT: &str = "tflite-runtime";
 const LIBRARY: &str = "libnui_tflite.so";
 // Core loads this relative path from the installed bundle.
 const POSE_ASSET: &str =
@@ -17,13 +20,13 @@ const POSE_ASSET: &str =
 /// Builds the shared runtime and stages the files required by linked tracker applications.
 pub(super) fn build(root: &Path, output: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let target = env::var("TARGET")?;
-    if !target.contains("linux") || target != env::var("HOST")? {
-        return Err(format!("bundled-runtime requires a native Linux build, got {target}").into());
+    let host = env::var("HOST")?;
+    if !target.contains("linux") || target != host {
+        return Err(format!("bundled-runtime requires a Linux target matching the build host, got target {target} and host {host}").into());
     }
     for input in [
         RUNTIME_PROJECT,
-        "mediapipe/modules/palm_detection/palm_detection_full.tflite",
-        "mediapipe/modules/hand_landmark/hand_landmark_full.tflite",
+        "mediapipe/modules",
         "third_party/org_tensorflow_custom_ops.diff",
         "third_party/licenses/opencv-4.10.0",
         "LICENSE",
@@ -80,7 +83,7 @@ pub(super) fn build(root: &Path, output: &Path) -> Result<(), Box<dyn std::error
     stage_file(&output.join(METADATA_FILE), &bundle.join(POSE_ASSET))?;
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=dylib=nui_tflite");
-    // Integration test executables load the staged runtime from the build directory.
+    // Integration test executables use tracking_bundle/lib/ to find the shared library at runtime.
     println!("cargo::rustc-link-arg-tests=-Wl,-rpath,{}", lib_dir.display());
     println!(
         "cargo:rustc-env=NUI_MEDIAPIPE_MODEL_ROOT={}",
@@ -122,7 +125,7 @@ fn stale_cmake_source(project: &Path, build: &Path) -> io::Result<Option<PathBuf
     Ok((!cache_matches_source).then(|| cached_source.to_path_buf()))
 }
 
-/// Reconfigures the native project when the checked-out Git commit changes.
+/// Tells Cargo to rebuild the runtime when the checked-out Git commit changes.
 fn watch_git_revision(root: &Path) {
     let git = |args: &[&str]| {
         let output = Command::new("git")
@@ -149,7 +152,7 @@ fn watch_git_revision(root: &Path) {
     }
 }
 
-/// Reports the failed build step alongside the native tool's diagnostics.
+/// Adds the build step to any error from the command.
 fn run(step: &str, command: &mut Command) -> Result<(), Box<dyn std::error::Error>> {
     let status = command
         .status()

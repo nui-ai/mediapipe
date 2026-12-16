@@ -1,4 +1,4 @@
-//! Exercises the five tracking models from Rust using a supplied native runtime.
+//! Exercises the five tracking models from Rust using a supplied TensorFlow Lite runtime.
 
 use std::path::Path;
 use std::time::{Duration, Instant};

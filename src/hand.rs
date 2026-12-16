@@ -456,10 +456,10 @@ fn landmark_rect(points: &[[f32; 3]; LANDMARK_COUNT], dimensions: [f32; 2]) -> H
     }
 }
 
-/// Computes the native hand fitting extrema for selected points.
+/// Finds the per-axis extrema used to fit the hand rectangle.
 fn point_bounds(points: &[[f32; 2]]) -> ([f32; 2], [f32; 2]) {
     let mut min = [f32::MAX; 2];
-    // Preserve the native fit's positive lower bound for a maximum.
+    // The C++ reference starts each maximum at the smallest positive normal float.
     let mut max = [f32::MIN_POSITIVE; 2];
     for point in points {
         for axis in 0..2 {

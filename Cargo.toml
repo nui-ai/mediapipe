@@ -6,8 +6,14 @@ publish = false
 links = "nui_tflite"
 
 [features]
-# This cargo feature builds the TensorFlow Lite shared library, and as such is practically
-# mandatory to use other than for fringe test-related scenarios such as the below listed.
+# This feature builds libnui_tflite.so with TensorFlow Lite, the XNNPACK CPU delegate,
+# and three custom operators required by the Attention face landmark model.
+# The build script creates tracking_bundle/ under Cargo's build-output directory (OUT_DIR).
+# It copies the shared library to tracking_bundle/lib/ for Cargo to link against.
+# The tracking_bundle/ directory also contains copies of the five checked-in model files
+# and the generated face-pose metadata for runtime use, plus license notices and the
+# corresponding Eigen source for distribution.
+#
 # Always build with this feature enabled, other than only in specific test-related
 # cases like the below or similar ones:
 #
@@ -17,9 +23,8 @@ links = "nui_tflite"
 #   built or a candidate replacement to the canonical one used. In that case you'd
 #   also pass the library path and model directory to the `tflite-runtime-check` example.
 #
-# • For more information about this part of the build, see native/README.md#building-the-linked-runtime-with-cargo.
-# • see `build.rs` for how the TensorFlow Lite shared library places the library and the hand and face inference
-#   models under one output directory and tells Cargo to find the library there at link time.
+# • For more information about this part of the build, see tflite-runtime/README.md#building-the-linked-runtime-with-cargo.
+# • See `tflite_runtime_build.rs` for the code that assembles the bundle and tells Cargo where to link the library.
 bundled-runtime = []
 # This cargo feature enables model fine-tuning the landmarks model and TFLite export for it.
 # fine-tuning currently uses TensorFlow Lite for running the layers frozen at fine-tuning,

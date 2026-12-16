@@ -1,4 +1,4 @@
-//! Owns TFLite interpreters and moves float tensors across the native runtime's C interface.
+//! Owns TensorFlow Lite interpreters and copies float tensors through the C API.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
@@ -12,7 +12,7 @@ const TFLITE_OK: c_int = 0;
 const TFLITE_FLOAT32: c_int = 1;
 
 // Keep the exported C symbol names and signatures together.
-macro_rules! native_api {
+macro_rules! declare_c_api {
     ($($(#[$attribute:meta])* fn $name:ident($($param:ident: $argument:ty),*) $(-> $result:ty)?;)+) => {
         #[cfg(feature = "bundled-runtime")]
         unsafe extern "C" {
@@ -50,7 +50,7 @@ macro_rules! native_api {
     };
 }
 
-native_api! {
+declare_c_api! {
     fn TfLiteVersion() -> *const c_char;
     fn TfLiteModelCreate(model_data: *const c_void, model_size: usize) -> *mut c_void;
     fn TfLiteModelCreateFromFile(path: *const c_char) -> *mut c_void;
@@ -87,12 +87,12 @@ pub struct Provenance {
     pub built_by_core_build_rs: bool,
 }
 
-/// Shares one loaded native library among model interpreters.
+/// Shares the loaded or linked TensorFlow Lite runtime among model interpreters.
 #[derive(Clone)]
 pub struct Runtime(Arc<Api>);
 
 impl Runtime {
-    /// Uses the TensorFlow Lite runtime linked into the application.
+    /// Uses the TensorFlow Lite shared library the application links against at build time.
     #[cfg(feature = "bundled-runtime")]
     pub fn linked() -> Self {
         Self(Arc::new(Api::linked()))
@@ -101,19 +101,19 @@ impl Runtime {
     /// Loads the repository's TFLite C library and its delegate and registration helpers.
     ///
     /// # Safety
-    /// The library must come from the trusted native build and implement the declared C ABI.
+    /// The library must come from a trusted build and implement the C ABI declared in this module.
     pub unsafe fn load(path: &Path) -> Result<Self, String> {
         Ok(Self(Arc::new(unsafe { Api::new(path)? })))
     }
 
-    /// Copies build provenance from the native code that will execute model inference.
+    /// Copies build provenance from the TensorFlow Lite runtime that executes model inference.
     pub fn provenance(&self) -> Provenance {
         let api = &self.0;
         // Both accessors return static C strings owned by the loaded library.
         unsafe {
             Provenance {
-                tflite_version: copy_native_string((api.TfLiteVersion)()),
-                source_commit: copy_native_string((api.nui_tflite_source_commit)()),
+                tflite_version: copy_c_string((api.TfLiteVersion)()),
+                source_commit: copy_c_string((api.nui_tflite_source_commit)()),
                 source_dirty: match (api.nui_tflite_source_dirty)() {
                     0 => Some(false),
                     1 => Some(true),
@@ -197,7 +197,8 @@ impl Runtime {
     }
 }
 
-/// Returns the model root staged by Cargo for this build.
+/// Returns the build's `tracking_bundle/` directory, where the trackers look for
+/// model files under `mediapipe/modules/`.
 #[cfg(feature = "bundled-runtime")]
 pub fn bundled_model_root() -> &'static Path {
     Path::new(env!("NUI_MEDIAPIPE_MODEL_ROOT"))
@@ -308,9 +309,9 @@ unsafe fn float_tensor_bytes(api: &Api, tensor: *const c_void) -> Result<usize, 
 }
 
 /// Copies a library-owned string while the function table keeps the library loaded.
-unsafe fn copy_native_string(pointer: *const c_char) -> String {
+unsafe fn copy_c_string(pointer: *const c_char) -> String {
     if pointer.is_null() {
-        return "unavailable (native library returned a null pointer)".to_owned();
+        return "unavailable (TensorFlow Lite runtime returned a null pointer)".to_owned();
     }
     unsafe { CStr::from_ptr(pointer) }
         .to_string_lossy()

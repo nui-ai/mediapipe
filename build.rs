@@ -6,7 +6,7 @@ const METADATA_TYPE: &str = "hand_tracking_mp_lean.tasks.vision.face_geometry.pr
 const METADATA_FILE: &str = "geometry_pipeline_metadata.binarypb";
 
 #[cfg(feature = "bundled-runtime")]
-mod native_build;
+mod tflite_runtime_build;
 
 // The bundled-runtime feature builds the pinned version of the TensorFlow Lite shared library.
 // See docs/c-cpp-build-requirement-options-going-forward.md for the pinning and related options.
@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .compile_protos(&[&schema], &[&geometry])?;
     encode_metadata(&protoc, &geometry, &schema, &metadata, &output)?;
     #[cfg(feature = "bundled-runtime")]
-    native_build::build(&root, &output)?;
+    tflite_runtime_build::build(&root, &output)?;
     Ok(())
 }
 

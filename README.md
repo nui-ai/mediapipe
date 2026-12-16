@@ -6,9 +6,9 @@ from face landmarks. Core uses it as a Cargo dependency on its
 `mediapipe-rustification` branch. [Core integration](https://github.com/nui-ai/core/tree/mediapipe-rustification)
 
 The crate runs the models on the CPU with TensorFlow Lite and XNNPACK. The
-bundled build uses CMake and Ninja for the native inference library. The native
-source in this checkout consists of the TensorFlow Lite bridge and the three
-custom operators used by the Attention face model.
+bundled build uses CMake and Ninja to build `libnui_tflite.so`. This checkout
+contains the C++ bridge and the three custom operators used by the Attention
+face model.
 
 ## Liberation process
 
@@ -50,7 +50,7 @@ Rust trackers directly. The crate runs the models through the TensorFlow Lite
 C API with XNNPACK as the CPU delegate. The Attention face model uses its three
 existing C++ custom operators.
 
-Three comparisons checked the port and the change to the native build.
+Three comparisons checked the port and the switch from Bazel to CMake for TensorFlow Lite.
 
 1. **Trackers.** The initial release replay sent the same RGB frames to the
    C++ and Rust trackers. All 914 frames matched in the hand, base face, and
@@ -67,7 +67,7 @@ Three comparisons checked the port and the change to the native build.
    sources together with the Attention operators and their registration bridge.
    The CMake and Bazel libraries produced bit-for-bit identical outputs on the
    verifier inputs for all five models and on a captured Attention input.
-   [TensorFlow Lite build and verification](native/README.md)
+   [TensorFlow Lite build and verification](tflite-runtime/README.md)
 
 Commit `fd4ea5ff3630a1bbbe9b92e44d115f018ff24490` is the last revision with
 the C++–Rust parity executables, the replay guide, and the report index. Read
@@ -83,8 +83,8 @@ describes how to capture new inputs for tracker testing.
 
 ## Build the Rust crate
 
-Run this command from the repository root to build the crate with its native
-CPU library and staged models.
+Run this command from the repository root to build the crate with the
+TensorFlow Lite shared library and staged models.
 
 ```sh
 cargo build --locked --release --features bundled-runtime
@@ -92,10 +92,10 @@ cargo build --locked --release --features bundled-runtime
 
 Cargo invokes CMake and Ninja to compile `libnui_tflite.so` and prepares the
 model files used by the hand and face trackers. The crate also accepts a
-caller-provided library and model directory. [Native build prerequisites](native/README.md#build-and-test) · [Using `nui-mediapipe` from another crate](docs/usage.md#use-from-another-crate)
+caller-provided library and model directory. [TensorFlow Lite build prerequisites](tflite-runtime/README.md#building-and-testing) · [Using `nui-mediapipe` from another crate](docs/usage.md#use-from-another-crate)
 
-A clean build fetches the pinned TensorFlow Lite and XNNPACK sources, their
-dependencies, and three face models. The [native build backup](native/README.md#backup-for-pinned-native-build-inputs)
+A clean build fetches the pinned TensorFlow Lite and XNNPACK sources and their
+dependencies. All five model files come from the checkout. The [archive of build inputs](tflite-runtime/README.md#the-cc-source-dependencies-archive)
 preserves those inputs and shows how to rebuild offline if the upstream files
 become unavailable.
 
@@ -104,4 +104,4 @@ become unavailable.
 - [Hand landmark model architecture](docs/hand-landmark-model.md)
 - [Face detection, landmark inference, and region reuse](docs/face-tracking.md)
 - [Face landmark coordinates and pose](docs/face-landmark-geometry.md)
-- [Native runtime licenses and redistribution](native/LICENSES.md)
+- [Runtime licenses and redistribution](tflite-runtime/LICENSES.md)

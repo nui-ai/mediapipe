@@ -365,7 +365,7 @@ mod tests {
 
     /// Checks the unchanged graph and one optimizer update against the earlier Python reconstruction.
     #[test]
-    #[cfg_attr(not(feature = "bundled-runtime"), ignore = "set NUI_TEST_TFLITE_LIBRARY for the native parity test")]
+    #[cfg_attr(not(feature = "bundled-runtime"), ignore = "set NUI_TEST_TFLITE_LIBRARY for the Python parity test")]
     fn matches_python_forward_and_update() {
         let assets = Path::new(env!("CARGO_MANIFEST_DIR"));
         let runtime = if let Some(library) = std::env::var_os("NUI_TEST_TFLITE_LIBRARY") {

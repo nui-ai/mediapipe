@@ -86,7 +86,7 @@ pub fn rotation_between(
     normalize_radians(target_angle - (-dy).atan2(dx))
 }
 
-/// Wraps a float angle to the native range using its double-precision constants.
+/// Wraps an angle in radians to one turn centered on zero using double-precision constants.
 pub fn normalize_radians(angle: f32) -> f32 {
     let angle = f64::from(angle);
     let (pi, tau) = (std::f64::consts::PI, std::f64::consts::TAU);

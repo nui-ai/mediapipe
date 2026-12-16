@@ -1,5 +1,5 @@
-# Install the tracking notices both with the shared library and as a standalone
-# component for Cargo, which stages the library itself.
+# A standalone CMake install copies the notices alongside the shared library.
+# Cargo's build script installs the notices component and copies the library separately.
 function(nui_install_notices dependency source)
   if(NOT IS_DIRECTORY "${source}")
     message(FATAL_ERROR "Source directory for ${dependency} notices is unavailable: ${source}")

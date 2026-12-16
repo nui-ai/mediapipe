@@ -7,11 +7,20 @@ endif()
 get_filename_component(source "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 set(modules "${NUI_MODEL_ROOT}/mediapipe/modules")
 
-foreach(model IN ITEMS palm_detection/palm_detection_full.tflite hand_landmark/hand_landmark_full.tflite)
+foreach(model IN ITEMS
+    palm_detection/palm_detection_full.tflite
+    hand_landmark/hand_landmark_full.tflite
+    face_detection/face_detection_short_range.tflite
+    face_landmark/face_landmark.tflite
+    face_landmark/face_landmark_with_attention.tflite)
   configure_file("${source}/mediapipe/modules/${model}" "${modules}/${model}" COPYONLY)
 endforeach()
 
-# Stage the exact face model versions used by the reference trackers.
+#[[
+Historical downloader for the pinned face models. The build copies these files
+from the checkout. Keep the old download commands as a reference for replacing
+the checked-in assets.
+
 function(stage_face_model model generation hash)
   set(destination "${modules}/${model}")
   if(EXISTS "${destination}")
@@ -45,3 +54,4 @@ stage_face_model(face_landmark/face_landmark.tflite 1676316347980492
   1055cb9d4a9ca8b8c688902a3a5194311138ba256bcc94e336d8373a5f30c814)
 stage_face_model(face_landmark/face_landmark_with_attention.tflite 1676415468821650
   e06a804e0144f9929eda782122916b35d60c697c3c9344013ca2bbe76a6ce2b4)
+]]

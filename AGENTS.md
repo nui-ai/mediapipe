@@ -7,6 +7,6 @@ guidance for verification.
 ## Verification
 
 - For Rust changes, run `cargo test --locked`.
-- For changes that affect inference or the native build, also run
+- For changes that affect inference or the TensorFlow Lite build, also run
   `cargo test --locked --release --features bundled-runtime`. See the
-  [native build prerequisites](native/README.md#building-and-testing).
+  [TensorFlow Lite build prerequisites](tflite-runtime/README.md#building-and-testing).

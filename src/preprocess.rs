@@ -107,7 +107,7 @@ impl Region {
         (Self { size, ..self }, padding)
     }
 
-    /// Computes the corner order used by the native rotated crop.
+    /// Computes the corners in the order used by OpenCV's `RotatedRect::points`.
     fn corners(self) -> [[f32; 2]; 4] {
         let [x, y] = self.center;
         let [width, height] = self.size;
@@ -134,7 +134,7 @@ pub enum Border {
     Replicate,
 }
 
-/// Samples a crop into row-major RGB floats using the native crop's quantized bilinear weights.
+/// Samples a crop into row-major RGB floats using OpenCV's quantized bilinear weights.
 pub fn crop(
     image: &RgbImage<'_>,
     region: Region,
@@ -164,7 +164,7 @@ pub fn crop(
         inverse_transform(region, width, height).ok_or("model crop transform is singular")?;
     let scale = (high - low) / 255.0;
     let normalized: [f32; 256] = std::array::from_fn(|pixel| (pixel as f32).mul_add(scale, low));
-    // Starting each block at the native sampler's origin preserves interpolation ties.
+    // Match OpenCV's block origins so coordinates round the same way at interpolation ties.
     let block_width = width.min(32 * 32 / height.min(16));
     let mut output = Vec::with_capacity(len);
     for y in 0..height {
@@ -193,7 +193,7 @@ pub fn crop(
     Ok(output)
 }
 
-/// Inverts the fitted pixel-to-tensor homography using the same direction as the native crop.
+/// Maps tensor coordinates back to source pixels by inverting the fitted homography.
 fn inverse_transform(region: Region, width: usize, height: usize) -> Option<Matrix3<f64>> {
     let output = [
         [0.0, height as f32],
@@ -247,7 +247,7 @@ fn inverse_transform(region: Region, width: usize, height: usize) -> Option<Matr
     )
 }
 
-/// Solves the homography with native pivot selection and arithmetic for interpolation ties.
+/// Solves the homography using OpenCV's LU pivot selection and arithmetic.
 fn solve_homography(mut rows: [[f64; 9]; 8]) -> Option<[f64; 8]> {
     for column in 0..8 {
         let mut pivot = column;
@@ -299,7 +299,7 @@ mod tests {
 
     /// Checks the OpenCV interpolation tie at the start of the second crop block.
     #[test]
-    fn padded_crop_matches_native_block_boundary() {
+    fn padded_crop_matches_opencv_at_block_boundary() {
         let (width, height, stride) = (193, 127, 595);
         let mut pixels = vec![9; height * stride];
         for y in 0..height {

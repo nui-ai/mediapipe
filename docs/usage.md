@@ -1,21 +1,25 @@
 # Rust hand and face tracking
 
-`nui-mediapipe` accepts borrowed RGB8 frames, including frames with
+This crate accepts borrowed RGB8 frames, including frames with
 padded rows. Its hand and face trackers run detection, landmark inference, and
 region reuse. `geometry::FaceGeometry::canonical()` constructs the optional pose
 estimator from the canonical face metadata encoded when Cargo builds the crate.
 
 Run `cargo build --locked --release` from the MediaPipe repository root. The
 crate loads `libnui_tflite.so` at runtime and opens the models from a caller-provided
-asset root. Build and stage both with the [native runtime instructions](../native/README.md).
+asset root. Build and stage both with the [TensorFlow Lite build instructions](../tflite-runtime/README.md).
 
-Enable `bundled-runtime` to have Cargo build the shared library with CMake and
-stage it with the hand and face models under the crate's `OUT_DIR`. This mode
-uses `tflite::Runtime::linked()` and `tflite::bundled_model_root()`. An application's
-build script receives the library directory as `DEP_NUI_TFLITE_LIB_DIR` and the
-model root as `DEP_NUI_TFLITE_MODEL_ROOT`. Use the library directory in the
-application's ELF runpath when running from the build tree. The build
-script also supplies `DEP_NUI_TFLITE_SOURCE_DIR`. Core uses that path to
+Enable `bundled-runtime` to build the shared library with CMake and have Cargo
+link against the copy in `tracking_bundle/lib/` under Cargo's build-output
+directory (`OUT_DIR`). Use `tflite::Runtime::linked()` to access the linked
+library and `tflite::bundled_model_root()` to find `tracking_bundle/`. The
+trackers load the model files from `mediapipe/modules/` under that root.
+
+A direct dependent's build script receives the library directory as
+`DEP_NUI_TFLITE_LIB_DIR` and the model root as `DEP_NUI_TFLITE_MODEL_ROOT`.
+Use the library directory in the application's ELF runpath when running from
+the build tree. Cargo also supplies the source checkout path as
+`DEP_NUI_TFLITE_SOURCE_DIR`. Core uses that path to
 locate [the hand fixture](../testdata/hand.jpg) and [the face fixture](../testdata/face.png).
 Both images came from the original MediaPipe test data.
 
@@ -44,8 +48,8 @@ nui-mediapipe = { path = "../mediapipe" }
 ```
 
 For a Git dependency, set `git` to `ssh://git@github.com/nui-ai/mediapipe.git` and
-`rev` to a commit containing the crate. Provide the native bundle built from
-that same revision with the application.
+`rev` to a commit containing the crate. Ship the directory containing the
+shared library and model files from that same revision with the application.
 
 ```rust
 use std::path::Path;

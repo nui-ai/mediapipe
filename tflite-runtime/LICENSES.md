@@ -1,14 +1,15 @@
 # MediaPipe tracking licenses and source
 
 The move to a Rust tracking crate ported specific OpenCV image operations and
-introduced a build that stages the native inference library for Core and Desktop
+introduced a build that stages `libnui_tflite.so` for Core and Desktop
 Agent. The OpenCV notices follow those operations into the Rust tracker. The
 other license files and the Eigen source accompany code that the CMake build
 includes in `libnui_tflite.so` or obtains for that build.
 
-The paths below are relative to the installed `licenses/` directory. This
-document is installed there as `README.md` so recipients can identify the
-notices and find the corresponding Eigen source.
+The paths below are relative to `licenses/` in the output directory that holds
+`libnui_tflite.so` and the tracking models. This document is installed there as
+`README.md` so recipients can identify the notices and find the corresponding
+Eigen source.
 
 ## MediaPipe source and attribution
 
@@ -26,6 +27,22 @@ Attention refinement mappings from the face graph, the ROI padding adapted from
 face geometry sources. The ROI and pose modules carry the applicable upstream
 copyright lines. The retained C++ Attention operators and face geometry source
 metadata carry their MediaPipe copyright headers in the source tree.
+
+## MediaPipe model files
+
+The two hand models and three face models in `mediapipe/modules/` are
+unmodified files from the MediaPipe Authors. All five match the files in the
+official MediaPipe 0.10.18 Python wheel byte for byte. The wheel declares
+Apache 2.0 and ships the same `LICENSE` that this project includes at
+`licenses/mediapipe/LICENSE` in the runtime bundle. [Upstream release](https://pypi.org/project/mediapipe/0.10.18/)
+
+The face model files match the exact revisions previously downloaded by the build.
+
+| Face model and original download | SHA-256 |
+| --- | --- |
+| [Short-range detector](https://storage.googleapis.com/mediapipe-assets/face_detection_short_range.tflite?generation=1677044301978921) | `bbff11cebd1eb27a1e004cae0b0e63ec8c551cbf34a4451148b4908b8db3eca8` |
+| [Base face landmarks](https://storage.googleapis.com/mediapipe-assets/face_landmark.tflite?generation=1676316347980492) | `1055cb9d4a9ca8b8c688902a3a5194311138ba256bcc94e336d8373a5f30c814` |
+| [Attention face landmarks](https://storage.googleapis.com/mediapipe-assets/face_landmark_with_attention.tflite?generation=1676415468821650) | `e06a804e0144f9929eda782122916b35d60c697c3c9344013ca2bbe76a6ce2b4` |
 
 ## OpenCV routines ported to Rust
 
@@ -52,13 +69,13 @@ bundle.
 
 | Installed file | License or notice and what it covers |
 | --- | --- |
-| `mediapipe/LICENSE` | Apache 2.0 for MediaPipe code, including the tracking code and native Attention operator registrations. |
+| `mediapipe/LICENSE` | Apache 2.0 for MediaPipe code, including the tracking code and C++ Attention operator registrations. |
 | `tensorflow/LICENSE` | Apache 2.0 for the TensorFlow Lite interpreter, kernels, and parser code adapted by our custom-operator patch. |
 | `xnnpack/LICENSE` | BSD-3-Clause terms for the CPU inference kernels used by the TFLite delegate. |
 | `cpuinfo/LICENSE` | BSD-2-Clause terms for CPU feature detection used by XNNPACK and Ruy. |
 | `pthreadpool/LICENSE` | BSD-2-Clause terms for the worker thread pool used by XNNPACK. |
-| `FXdiv/LICENSE` | MIT terms for the fast integer division headers used by the native dependencies. |
-| `FP16/LICENSE` | MIT terms for the half-precision conversion headers used in the native build. |
+| `FXdiv/LICENSE` | MIT terms for the fast integer division headers used by the runtime dependencies. |
+| `FP16/LICENSE` | MIT terms for the half-precision conversion headers used to compile the runtime. |
 | `abseil-cpp/LICENSE` | Apache 2.0 for the C++ utilities used by TensorFlow Lite. |
 | `farmhash/COPYING` | MIT terms and copyright notice for the hashing routines used by TensorFlow Lite. |
 | `fft2d/readme2d.txt` | Takuya Ooura's copyright and permission text carried by the FFT source used by TensorFlow Lite. See the [author's distribution terms](https://www.kurims.kyoto-u.ac.jp/~ooura/fft.html). |
@@ -66,7 +83,7 @@ bundle.
 | `gemmlowp/LICENSE` | Apache 2.0 for low-precision matrix operations used by TensorFlow Lite. |
 | `ml_dtypes/LICENSE` | Apache 2.0 for numeric type definitions used by TensorFlow Lite. |
 | `ml_dtypes/LICENSE.eigen` | The MPL 2.0 text that `ml_dtypes` supplies for the Eigen code in its source distribution. The runtime's compiled Eigen headers are supplied in the archive below. |
-| `ruy/LICENSE` | Apache 2.0 for the native matrix multiplication library used by TensorFlow Lite. |
+| `ruy/LICENSE` | Apache 2.0 for the matrix multiplication library used by TensorFlow Lite. |
 | `neon2sse/LICENSE` | Intel's copyright and redistribution terms for the NEON compatibility headers. Included when the build fetches them. |
 | `kleidiai/Apache-2.0.txt` | Apache 2.0 terms from the KleidiAI upstream license directory. Included when XNNPACK builds with KleidiAI for Arm. |
 | `kleidiai/BSD-3-Clause.txt` | BSD-3-Clause terms from the same KleidiAI license directory. |
@@ -103,4 +120,4 @@ The final package also needs the notices and any source information for its
 other dependencies and assets. Generate those from the dependencies enabled for
 that release, and check the contents of the finished package. The MediaPipe
 build produces the same layout for each build so package scripts can copy it as
-a unit and take updated notices and Eigen source when the native pins change.
+a unit and take updated notices and Eigen source when the CMake dependency pins change.

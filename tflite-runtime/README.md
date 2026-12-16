@@ -1,18 +1,19 @@
 # Building TensorFlow Lite for this Crate
 
-`nui-mediapipe` uses TensorFlow, as the shared library `libnui_tflite.so`, to run hand and face
-inference models. CMake compiles and links this library from TensorFlow Lite,
-the XNNPACK CPU delegate, and the MediaPipe bridge and Attention kernels. A
-runtime bundle gives Rust applications that library alongside the five model
-files they use for inference.
+This crate runs hand and face inference through `libnui_tflite.so`. CMake
+builds the shared library with TensorFlow Lite, the XNNPACK CPU delegate, and
+the three custom operators required by the Attention face landmark model.
+
+Both build paths below put the shared library, five model files, and license
+notices in one output directory, called the bundle.
 
 ## Why we build the C/C++ runtime from source
 
 The Attention face model requires three version-2 CPU operators:
 `Landmarks2TransformMatrix`, `TransformTensorBilinear`, and `TransformLandmarks`.
 When CMake fetches TensorFlow, it applies the MediaPipe patch that supplies the
-attribute parsers these kernels use. The bridge registers the kernels with
-the TensorFlow Lite interpreter and creates the XNNPACK delegate using the
+attribute parsers these kernels use. This crate's C++ bridge registers the
+kernels with the TensorFlow Lite interpreter and creates the XNNPACK delegate using the
 headers from the same build. `libnui_tflite.so` exports the TensorFlow Lite C
 API and the bridge functions that Rust calls to set up inference.
 [Bridge](tflite_bridge.cc) · [TensorFlow patch](../third_party/org_tensorflow_custom_ops.diff)
@@ -42,20 +43,21 @@ C/C++ build altogether for inference.
 
 ## The C/C++ Source Dependencies Archive
 
-The [MediaPipe native sources archive](https://github.com/nui-ai/mediapipe-native-sources)
+The [archive of TensorFlow Lite build inputs](https://github.com/nui-ai/mediapipe-native-sources)
 backs up the exact TensorFlow Lite and XNNPACK revisions pinned by this CMake
-build, their transitive sources, and the downloaded face models. It keeps the
-original download bytes for checksum verification if upstream changes or
-removes a file. Use the archive capture that matches the native build inputs
-for your MediaPipe revision. The archive documents how to rebuild offline.
+build and their transitive sources. Historical captures include the three face
+models that earlier builds downloaded. The archive keeps the original bytes
+for checksum verification if upstream changes or removes a file. Use the capture
+that matches the CMake build inputs for your MediaPipe revision. The archive
+documents how to rebuild offline.
 
 ## Building and Testing
 
 Run the commands from the MediaPipe repository root. The Linux build uses
 CMake 3.24 or later, Ninja, a C compiler, a compiler with C++17 support, Git,
-`patch`, and Python 3. A clean CMake configure fetches the native dependency
-sources. The model-staging script copies the two checked-in hand models and
-downloads the three checksum-pinned face models when needed.
+`patch`, and Python 3. A clean CMake configure fetches the pinned source
+dependencies. The model-staging script copies all five model files from
+`mediapipe/modules/` in this checkout into the runtime bundle.
 [Model staging script](stage_models.cmake)
 
 ### Building the linked runtime with Cargo
@@ -66,18 +68,21 @@ Enable `bundled-runtime` for Rust callers that use `tflite::Runtime::linked()`.
 cargo build --locked --release --features bundled-runtime
 ```
 
-The build script configures `native/` with `OUT_DIR/tflite-build` as the CMake
-build directory. `OUT_DIR` is the output directory Cargo assigns to the build
-script. After CMake builds the shared library, the script stages it with the
-five model files, license notices, and face pose metadata generated from
-`assets/face_geometry/` in `OUT_DIR/tracking_bundle`. The script tells Cargo
-to link against the staged library. Core reads the library directory and model
-root from Cargo's dependency metadata when it builds its applications.
-[Native build script](../native_build.rs) · [Rust caller setup](../docs/usage.md)
+The build script configures `tflite-runtime/` and builds `libnui_tflite.so` in
+`tflite-build/` under Cargo's build-output directory (`OUT_DIR`). It copies the
+library into `OUT_DIR/tracking_bundle/lib/` for Cargo to link against.
 
-When the cached CMake source directory points at another checkout, the build
-script passes `--fresh` to CMake to reset the configuration and logs both source
-paths. Use Cargo's `-vv` to see the warning when MediaPipe is a dependency.
+The build script copies the checked-in models into
+`OUT_DIR/tracking_bundle/mediapipe/modules/` and adds the face-pose metadata
+generated from `assets/face_geometry/` and the license notices. Core receives
+the library directory and the model root as separate paths through Cargo's
+dependency metadata. Its trackers use the bundle directory as the default
+model root at runtime.
+[Cargo runtime build module](../tflite_runtime_build.rs) · [Rust caller setup](../docs/usage.md)
+
+When the CMake cache records a different source directory, the build script
+passes `--fresh` to CMake to reset the configuration and logs both source paths.
+Use Cargo's `-vv` to see the warning when MediaPipe is a dependency.
 
 ### Building and Verifying only the Cmake bundle
 
@@ -90,10 +95,10 @@ under `mediapipe/modules/` in that same directory.
 work_dir=$(mktemp -d)
 build_dir="$work_dir/build"
 bundle_dir="$work_dir/bundle"
-cmake -S native -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake -S tflite-runtime -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build "$build_dir" --target nui_tflite --parallel 8
 cmake --install "$build_dir" --prefix "$bundle_dir"
-cmake -DNUI_MODEL_ROOT="$bundle_dir" -P native/stage_models.cmake
+cmake -DNUI_MODEL_ROOT="$bundle_dir" -P tflite-runtime/stage_models.cmake
 ```
 
 For a manual build directory previously configured from a different checkout,
@@ -113,6 +118,6 @@ synthetic inputs. For Attention, the bridge registers the three custom
 operators before the interpreter is created.
 [Smoke checker source](../examples/tflite-runtime-check.rs)
 
-Both build paths stage `licenses/` with the OpenCV attribution, native
-license texts, and corresponding Eigen source.
+Both build paths stage `licenses/` with the OpenCV attribution, license texts
+for the shared library's dependencies, and corresponding Eigen source.
 [License inventory and packaging handoff](LICENSES.md) · [OpenCV attribution](../third_party/licenses/opencv-4.10.0/README.md)

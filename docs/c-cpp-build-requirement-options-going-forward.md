@@ -1,11 +1,11 @@
 # C/C++ build Requirement Options Going Forward
 
-The `nui-mediapipe` tracking runtime uses an aging TensorFlow Lite snapshot
-from September 2024. This note compares three ways to replace it and,
-independently, avoid a C/C++ build altogether for inference. It covers the
-five models used by Core and Desktop Agent, the implications of keeping or
-replacing the legacy Attention face model, and the evidence needed to judge
-a change in downstream head tracking.
+This crate runs hand and face inference with a TensorFlow Lite runtime built
+from an aging September 2024 snapshot. This note compares three ways to
+replace that runtime and, independently, avoid a C/C++ build altogether for
+inference. It covers the five models used by Core and Desktop Agent, the
+implications of keeping or replacing the legacy Attention face model, and
+the evidence needed to judge a change in downstream head tracking.
 
 ## Table of contents
 
@@ -29,7 +29,7 @@ a change in downstream head tracking.
    December 2026. The Attention bridge relies on that generation's
    experimental custom-operator API and C++ internals. Qualify a maintained
    inference runtime that supports the tracking models and the interfaces
-   needed to run them. [Current pin](../native/CMakeLists.txt) · [Attention bridge](../native/tflite_bridge.cc)
+   needed to run them. [Current pin](../tflite-runtime/CMakeLists.txt) · [Attention bridge](../tflite-runtime/tflite_bridge.cc)
 2. **Avoid a C/C++ build altogether.** Use a runtime that its maintainers have
    already compiled for each target we ship. Our release build and downstream
    builds package the shared library and model files. Cargo compiles the Rust
@@ -39,18 +39,18 @@ Publishing our own prebuilt `libnui_tflite.so` could save Core and Desktop Agent
 from compiling it. Producing that library in release CI would still require
 our C/C++ build. A prebuilt library from the runtime maintainers can remove
 that build from both places. The scope here is the inference runtime and its
-operators. [Current build and bundle layout](../native/README.md#build-and-test)
+operators. [Current build and bundle layout](../tflite-runtime/README.md#building-and-testing)
 
 ## TensorFlow and TensorFlow Lite in this codebase
 
 TensorFlow is the broader framework used to develop and train models.
 TensorFlow Lite is its on-device inference runtime and uses a FlatBuffer
 model format. This crate starts with five ready-to-run `.tflite` files. The
-build copies the two hand models and downloads three face models. Rust
+build copies the two hand models and three face models from the checkout. Rust
 prepares input tensors, calls the TensorFlow Lite interpreter through its
 `TfLite*` C API, and uses the outputs for detection and tracking. The crate
 does no TensorFlow training or model conversion at build time or runtime.
-[Model staging](../native/stage_models.cmake) · [Rust inference calls](../src/tflite.rs) · [TensorFlow model conversion](https://developers.google.com/edge/litert/conversion/tensorflow/overview)
+[Model staging](../tflite-runtime/stage_models.cmake) · [Rust inference calls](../src/tflite.rs) · [TensorFlow model conversion](https://developers.google.com/edge/litert/conversion/tensorflow/overview)
 
 CMake fetches the full TensorFlow source archive because the pinned revision
 includes the interpreter in `tensorflow/lite`. It builds the Lite C target
@@ -58,8 +58,8 @@ into `libnui_tflite.so` with XNNPACK and the MediaPipe Attention kernels.
 The installed library does inference without the full TensorFlow runtime
 or Python. The reported `2.18.0` comes from the TensorFlow source tree's
 version macros. Attention needs three MediaPipe operators implemented against
-Lite interfaces, which is the main reason the native bridge is coupled to
-this source tree. [CMake targets](../native/CMakeLists.txt) · [Lite version header](https://github.com/tensorflow/tensorflow/blob/5329ec8dd396487982ef3e743f98c0195af39a6b/tensorflow/lite/version.h)
+Lite interfaces, which is the main reason the C++ bridge is coupled to
+this source tree. [CMake targets](../tflite-runtime/CMakeLists.txt) · [Lite version header](https://github.com/tensorflow/tensorflow/blob/5329ec8dd396487982ef3e743f98c0195af39a6b/tensorflow/lite/version.h)
 
 Google now develops LiteRT in a separate repository. LiteRT still supports
 the `.tflite` format and offers the Interpreter API alongside the newer
@@ -84,7 +84,7 @@ optimized CPU kernels. TensorFlow Lite selects the parts of the graph to hand
 to XNNPACK, and CPU feature detection and threading affect which kernels run
 and how they are scheduled. The repo records bit-for-bit agreement between the
 Bazel and CMake builds on the verifier inputs for all five models and one
-captured Attention crop. [Dependency pins](../native/CMakeLists.txt) · [Historical runtime comparison](https://github.com/nui-ai/mediapipe/blob/fd4ea5ff3630a1bbbe9b92e44d115f018ff24490/mediapipe/liberated/tflite_runtime/README.md#compare-with-a-reference)
+captured Attention crop. [Dependency pins](../tflite-runtime/CMakeLists.txt) · [Historical runtime comparison](https://github.com/nui-ai/mediapipe/blob/fd4ea5ff3630a1bbbe9b92e44d115f018ff24490/mediapipe/liberated/tflite_runtime/README.md#compare-with-a-reference)
 
 The palm detector, hand landmark model, face detector, and Base face landmark
 model use built-in TensorFlow Lite operators. Legacy Attention uses three
@@ -104,7 +104,7 @@ delegate with the same runtime headers. Rust's loader resolves the bridge's
 symbols for every caller and reports the TensorFlow Lite version as provenance.
 The exact revision is supported by the historical comparison. An upgrade has
 to meet the operator, interface, and behavior requirements of the bundle.
-[Registration bridge](../native/tflite_bridge.cc) · [TensorFlow patch](../third_party/org_tensorflow_custom_ops.diff) · [Rust loader](../src/tflite.rs)
+[Registration bridge](../tflite-runtime/tflite_bridge.cc) · [TensorFlow patch](../third_party/org_tensorflow_custom_ops.diff) · [Rust loader](../src/tflite.rs)
 
 ## Three paths forward
 
@@ -116,8 +116,8 @@ to meet the operator, interface, and behavior requirements of the bundle.
 
 **Path 1** starts with the current patch and bridge. A newer source build
 provides a narrow experiment because the model files and Rust interface stay
-the same. The native build and dependency notices follow the new runtime
-release. [TensorFlow 2.22.0 release](https://github.com/tensorflow/tensorflow/releases/tag/v2.22.0) · [Runtime packaging notices](../native/LICENSES.md)
+the same. The CMake build and dependency notices follow the new runtime
+release. [TensorFlow 2.22.0 release](https://github.com/tensorflow/tensorflow/releases/tag/v2.22.0) · [Runtime packaging notices](../tflite-runtime/LICENSES.md)
 
 **Path 2** moves the attribute parsing and kernel math out of the TensorFlow
 tree. With a Rust port, the tracker registers C-compatible Rust callbacks using
@@ -126,7 +126,7 @@ prepare output shapes, and implement the original math. The runtime must
 resolve each operator by name at version 2. The Rust implementation must also
 match boundary behavior, including the bilinear sampler's half-pixel correction
 and handling of samples outside the feature map.
-[Operator callback interface](https://github.com/google-ai-edge/LiteRT/blob/main/tflite/core/c/operator.h) · [Existing bilinear kernel](../native/attention_ops/transform_tensor_bilinear.cc)
+[Operator callback interface](https://github.com/google-ai-edge/LiteRT/blob/main/tflite/core/c/operator.h) · [Existing bilinear kernel](../tflite-runtime/attention_ops/transform_tensor_bilinear.cc)
 
 **Path 3** runs Face Mesh V2, Google's newer model for estimating a 478-point
 face mesh from a crop, in the existing Rust face tracker. Rust already decides
@@ -171,7 +171,7 @@ as part of the MediaPipe Solutions preview at I/O in May 2023.
 The bundled BlazeFace graph and weights match the detector pinned by this
 repository. Decoding both files with the TensorFlow Lite schema found a
 difference only in the embedded metadata.
-[Face Landmarker bundle contents](https://huggingface.co/litert-community/MediaPipe-FaceLandmarker) · [Rust detector pin](../native/stage_models.cmake)
+[Face Landmarker bundle contents](https://huggingface.co/litert-community/MediaPipe-FaceLandmarker) · [Rust detector pin](../tflite-runtime/stage_models.cmake)
 
 Path 3 would take just the V2 landmark network from the bundle and call it
 through the inference runtime. Attention takes a 192 by 192 face crop and
@@ -271,11 +271,11 @@ pose, fewer lost tracks, shorter recovery, and acceptable latency.
 
 ## Licensing and developer API implications
 
-The MediaPipe v0.10.13 source and the standalone Face Mesh V2 weights carry
-Apache 2.0. A byte comparison found all five legacy model assets in the official
-v0.10.13 Python wheel with matching content. The V2 license comes from Google's
+The legacy MediaPipe model files in this checkout match the assets in the
+official Apache-2.0 MediaPipe 0.10.18 Python wheel byte for byte. The standalone
+Face Mesh V2 weights also carry Apache 2.0. The V2 license comes from Google's
 model card, and the tested `.task` archive matches the SHA-256 of the bundle
-published with the card. [Legacy distribution](https://pypi.org/project/mediapipe/0.10.13/#files) · [V2 license and provenance](https://huggingface.co/litert-community/MediaPipe-FaceLandmarker#license-and-citation)
+published with the card. [Legacy model provenance](../tflite-runtime/LICENSES.md#mediapipe-model-files) · [V2 license and provenance](https://huggingface.co/litert-community/MediaPipe-FaceLandmarker#license-and-citation)
 
 Distributing the weights under Apache 2.0 calls for including the license and
 applicable notices, and marking modified files. The distribution must also
@@ -342,7 +342,7 @@ The Cargo build used to fail at CMake configure when a reused build directory
 held a cache for another MediaPipe checkout. The build script now detects the
 source path mismatch and passes `--fresh` to CMake. This resolves the checkout
 switch failure for the `bundled-runtime` build.
-[Cache fix](https://github.com/nui-ai/mediapipe/commit/1bb7f664ceabb6cb29954dd559a432111490185b) · [Build script](../native_build.rs)
+[Cache fix](https://github.com/nui-ai/mediapipe/commit/1bb7f664ceabb6cb29954dd559a432111490185b) · [Cargo runtime build module](../tflite_runtime_build.rs)
 
 The Linux x86-64 build has 16 external source inputs, including six pinned
 directly in this repository and ten transitive dependencies. The capture also
@@ -351,7 +351,7 @@ from September 2024, Protobuf from October 2022, and FarmHash from May 2019.
 A clean configure depends on upstream hosts continuing to serve those exact
 revisions and archive bytes. A removed download or a changed checksum could
 block the build even if the existing sources still compile.
-[CMake pins](../native/CMakeLists.txt) · [Archived input manifest and sources](https://github.com/nui-ai/mediapipe-native-sources)
+[CMake pins](../tflite-runtime/CMakeLists.txt) · [Archived input manifest and sources](https://github.com/nui-ai/mediapipe-native-sources)
 
 The private `nui-ai/mediapipe-native-sources` repo preserves the complete
 prepared source trees for those inputs, including submodules, along with the
@@ -365,4 +365,4 @@ The installed runtime's notice inventory covers the shipped bundle. Many
 of the upstream licenses allow redistribution subject to their terms. Public
 release of the full backup would require its own license review, including
 the additional files, submodules, and assets in the archived trees.
-[Runtime and model notices](../native/LICENSES.md)
+[Runtime and model notices](../tflite-runtime/LICENSES.md)
