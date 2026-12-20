@@ -1,7 +1,9 @@
 //! Fine-tunes the metric landmark output of MediaPipe Full on CPU.
 
 mod angles;
+mod gradnorm;
 mod model_file;
+mod proportions;
 
 use std::path::Path;
 
@@ -15,8 +17,11 @@ use crate::{
     tflite::{Model, Runtime},
 };
 
-pub use self::angles::{AngleStatistics, ReferencePose};
+pub use self::angles::{AngleStatistics, ReferencePose, SegmentAngle};
+use self::gradnorm::ReferenceBalance;
+pub use self::gradnorm::{ReferenceLossEpoch, ReferencePoseLoss};
 use self::model_file::ModelFile;
+pub use self::proportions::ProportionsLoss;
 use super::{Hand, HandRect, LANDMARK_COUNT, LandmarkCrop, LandmarkModel};
 
 const CHANNELS: i64 = 1152;
@@ -46,9 +51,9 @@ impl TrainingCrop {
 /// Chooses which information is reliable as a loss target for one crop.
 #[derive(Clone, Copy)]
 pub enum Target {
-    /// The original metric XYZ is a verified per-image target.
+    /// The original per-image metric XYZ is trusted.
     VerifiedLandmarks,
-    /// Only the fixed pose is verified, so use the shared reference angles.
+    /// The crop depicts the shared reference pose.
     ReferenceAngles,
 }
 
@@ -113,6 +118,11 @@ pub enum TrainingArchitecture {
     DepthwiseAndMetricHead,
 }
 
+enum ProportionsSupervision {
+    AllCrops(ProportionsLoss),
+    ReferenceCrops { proportions: ProportionsLoss, balance: ReferenceBalance },
+}
+
 /// Extracts fixed features in TFLite and trains the selected layers in LibTorch.
 pub struct FineTuner {
     runtime: Runtime,
@@ -123,6 +133,7 @@ pub struct FineTuner {
     head_weight: Tensor,
     head_bias: Tensor,
     optimizer: nn::Optimizer,
+    proportions_loss: Option<ProportionsSupervision>,
 }
 
 impl FineTuner {
@@ -170,7 +181,34 @@ impl FineTuner {
             head_weight,
             head_bias,
             optimizer,
+            proportions_loss: None,
         })
+    }
+
+    /// Uses calibrated segment ratios as the sole supervision for every crop.
+    pub fn with_proportions_loss(mut self, loss: ProportionsLoss) -> Self {
+        self.proportions_loss = Some(ProportionsSupervision::AllCrops(loss));
+        self
+    }
+
+    /// Trains reference crops on angles and ratios, and trusted crops on their original XYZ.
+    pub fn with_reference_pose_loss(
+        mut self,
+        proportions: ProportionsLoss,
+        config: ReferencePoseLoss,
+    ) -> Result<Self, String> {
+        let balance = ReferenceBalance::new(config, proportions.weight)?;
+        self.proportions_loss = Some(ProportionsSupervision::ReferenceCrops { proportions, balance });
+        Ok(self)
+    }
+
+    /// Reports reference-pose loss terms and adjusts their weights for the next epoch.
+    pub fn finish_reference_loss_epoch(&mut self) -> Option<ReferenceLossEpoch> {
+        if let Some(ProportionsSupervision::ReferenceCrops { balance, .. }) = &mut self.proportions_loss {
+            balance.finish_epoch()
+        } else {
+            None
+        }
     }
 
     /// Opens independent interpreters for a worker preparing crops from the bundled checkpoint.
@@ -198,7 +236,7 @@ impl FineTuner {
         )
     }
 
-    /// Applies one weighted XYZ or angle loss per crop and updates the trainable layers.
+    /// Applies each crop's supervision and updates the trainable layers.
     pub fn step(
         &mut self,
         batch: &[Example<'_>],
@@ -216,20 +254,43 @@ impl FineTuner {
         }
         let features: Vec<_> = batch.iter().map(|example| &example.crop.features).collect();
         let prediction = self.forward(&Tensor::cat(&features, 0));
-        let xyz_targets: Vec<_> = batch
-            .iter()
-            .flat_map(|example| example.crop.original_landmarks.into_iter().flatten())
-            .collect();
-        let xyz_targets = Tensor::from_slice(&xyz_targets).view([-1, LANDMARK_COUNT as i64, 3]);
-        let xyz_errors = ((&prediction - xyz_targets) / XYZ_SCALE_METERS)
-            .square()
-            .mean_dim(&[1_i64, 2][..], false, Kind::Float);
-        let angle_errors = reference.errors(&prediction);
-        let use_angles: Vec<_> = batch
-            .iter()
-            .map(|example| matches!(example.target, Target::ReferenceAngles))
-            .collect();
-        let errors = angle_errors.where_self(&Tensor::from_slice(&use_angles), &xyz_errors);
+        let errors = match &mut self.proportions_loss {
+            Some(ProportionsSupervision::AllCrops(loss)) => loss.errors(&prediction) * loss.weight,
+            Some(ProportionsSupervision::ReferenceCrops { proportions, balance }) => {
+                let use_angles: Vec<_> = batch.iter()
+                    .map(|example| matches!(example.target, Target::ReferenceAngles)).collect();
+                let reference_frames = use_angles.iter().filter(|&&value| value).count();
+                let xyz_errors = xyz_errors(&prediction, batch);
+                if reference_frames == 0 {
+                    xyz_errors
+                } else {
+                    let use_angles = Tensor::from_slice(&use_angles);
+                    let angle = reference.errors(&prediction);
+                    let ratio = proportions.errors(&prediction);
+                    let [angle_weight, ratio_weight] = balance.weights;
+                    let layer = if self.depthwise_weight.requires_grad() {
+                        [&self.depthwise_weight, &self.depthwise_bias]
+                    } else {
+                        [&self.head_weight, &self.head_bias]
+                    };
+                    balance.observe(
+                        [&angle.masked_select(&use_angles).mean(Kind::Float),
+                         &ratio.masked_select(&use_angles).mean(Kind::Float)],
+                        layer,
+                        reference_frames,
+                    )?;
+                    (angle * angle_weight + ratio * ratio_weight).where_self(&use_angles, &xyz_errors)
+                }
+            }
+            None => {
+                let use_angles: Vec<_> = batch
+                    .iter()
+                    .map(|example| matches!(example.target, Target::ReferenceAngles))
+                    .collect();
+                let xyz_errors = xyz_errors(&prediction, batch);
+                reference.errors(&prediction).where_self(&Tensor::from_slice(&use_angles), &xyz_errors)
+            }
+        };
         let weights: Vec<_> = batch.iter().map(|example| example.weight).collect();
         let loss = (errors * Tensor::from_slice(&weights)).mean(Kind::Float);
         let value = loss.double_value(&[]);
@@ -289,6 +350,16 @@ impl FineTuner {
 }
 
 /// Feeds the sampled crop to both interpreters.
+fn xyz_errors(prediction: &Tensor, batch: &[Example<'_>]) -> Tensor {
+    let targets: Vec<_> = batch.iter()
+        .flat_map(|example| example.crop.original_landmarks.into_iter().flatten())
+        .collect();
+    let targets = Tensor::from_slice(&targets).view([-1, LANDMARK_COUNT as i64, 3]);
+    ((prediction - targets) / XYZ_SCALE_METERS)
+        .square()
+        .mean_dim(&[1_i64, 2][..], false, Kind::Float)
+}
+
 fn prepare_crop(
     original: &mut LandmarkModel,
     prefix: &mut Model,
