@@ -1,4 +1,4 @@
-//! Trains middle and ring MCP offsets and thumb positions in the palm frame.
+//! Trains middle and ring MCP offsets and the thumb CMC's in-plane position.
 
 use super::super::Handedness;
 use tch::{Kind, Tensor};
@@ -28,43 +28,42 @@ impl ArcTarget {
     }
 }
 
-/// Holds optional palm arc targets for all crops and a thumb target for the reference pose.
+/// Holds optional palm arc targets for all crops and an in-plane thumb CMC target for the reference pose.
 #[derive(Default)]
 pub(super) struct PalmShapeLoss {
     pub(super) transverse: Option<ArcTarget>,
     pub(super) coronal: Option<ArcTarget>,
-    pub(super) thumb: Option<ThumbPositionTarget>,
+    pub(super) thumb_cmc: Option<ThumbCmcTarget>,
 }
 
-/// Expected signed thumb coordinates in palm widths, in CMC, MCP, IP and tip order.
-pub(super) struct ThumbPositionTarget {
+/// Reference across-palm and along-palm thumb CMC distances in palm widths.
+pub(super) struct ThumbCmcTarget {
     coordinates: Tensor,
     weight: f64,
 }
 
-impl ThumbPositionTarget {
-    /// Validates the reference positions and weight before the first batch.
-    pub(super) fn new(coordinates: [[f64; 3]; 4], weight: f64) -> Result<Self, String> {
-        let coordinates = coordinates.map(|position| position.map(|value| value as f32));
-        if !coordinates.as_flattened().iter().all(|value| value.is_finite()) || !weight.is_finite() || weight <= 0.0 {
-            return Err("thumb position loss requires finite palm coordinates and a positive, finite weight".to_owned());
+impl ThumbCmcTarget {
+    /// Validates the reference distances and weight before the first batch.
+    pub(super) fn new(coordinates: [f64; 2], weight: f64) -> Result<Self, String> {
+        let coordinates = coordinates.map(|value| value as f32);
+        if !coordinates.iter().all(|value| value.is_finite()) || !weight.is_finite() || weight <= 0.0 {
+            return Err("thumb CMC loss requires finite in-plane distances and a positive, finite weight".to_owned());
         }
-        Ok(Self { coordinates: Tensor::from_slice(coordinates.as_flattened()).view([4, 3]), weight })
+        Ok(Self { coordinates: Tensor::from_slice(&coordinates), weight })
     }
 
-    /// Averages the squared 3D distances across the four thumb landmarks in each crop.
+    /// Computes the weighted squared in-plane distance for each crop.
     fn errors(&self, coordinates: &Tensor) -> Tensor {
-        (coordinates - &self.coordinates).square().sum_dim_intlist(&[2_i64][..], false, Kind::Float)
-            .mean_dim(&[1_i64][..], false, Kind::Float) * self.weight
+        (coordinates - &self.coordinates).square().sum_dim_intlist(&[1_i64][..], false, Kind::Float) * self.weight
     }
 }
 
 impl PalmShapeLoss {
-    /// Adds the arc errors throughout the batch and the thumb errors on the selected crops.
+    /// Adds the arc errors throughout the batch and the in-plane thumb CMC errors on the selected crops.
     pub(super) fn add_errors(
         &self, mut errors: Tensor, points: &Tensor, handedness: impl IntoIterator<Item = Handedness>, reference_mask: Option<&Tensor>,
     ) -> Tensor {
-        let thumb_target = self.thumb.as_ref().zip(reference_mask);
+        let thumb_target = self.thumb_cmc.as_ref().zip(reference_mask);
         if self.transverse.is_none() && self.coronal.is_none() && thumb_target.is_none() { return errors; }
         let [wrist, index, middle, ring, pinky] = [0, 5, 9, 13, 17].map(|point| points.select(1, point));
         let across = pinky - &index;
@@ -74,22 +73,20 @@ impl PalmShapeLoss {
         let normal = &normal / vector_length(&normal);
         let toward_fingertips = normal.cross(&across, 1);
         let offsets = [middle, ring].map(|point| (point - &index) / &breadth);
-        if self.transverse.is_some() || thumb_target.is_some() {
+        if let Some(target) = &self.transverse {
             // Core flips the model's camera-relative labels to get physical handedness.
             let dorsal_signs: Vec<f32> = handedness.into_iter().map(|side| match side {
                 Handedness::Left => 1.0,
                 Handedness::Right => -1.0,
             }).collect();
             let dorsal = &normal * Tensor::from_slice(&dorsal_signs).unsqueeze(1);
-            if let Some(target) = &self.transverse {
-                errors = errors + target.errors(&offsets, &dorsal);
-            }
-            if let Some((target, mask)) = thumb_target {
-                let basis = Tensor::stack(&[&across, &toward_fingertips, &dorsal], 2);
-                let thumb = (points.narrow(1, 1, 4) - index.unsqueeze(1)) / breadth.unsqueeze(1);
-                let thumb_errors = target.errors(&thumb.matmul(&basis));
-                errors = errors + thumb_errors.where_self(mask, &Tensor::zeros_like(&thumb_errors));
-            }
+            errors = errors + target.errors(&offsets, &dorsal);
+        }
+        if let Some((target, mask)) = thumb_target {
+            let basis = Tensor::stack(&[&across, &toward_fingertips], 2);
+            let cmc = (points.narrow(1, 1, 1) - index.unsqueeze(1)) / breadth.unsqueeze(1);
+            let cmc_errors = target.errors(&cmc.matmul(&basis).squeeze_dim(1));
+            errors = errors + cmc_errors.where_self(mask, &Tensor::zeros_like(&cmc_errors));
         }
         if let Some(target) = &self.coronal {
             errors = errors + target.errors(&offsets, &toward_fingertips);
@@ -121,7 +118,7 @@ mod tests {
         let loss = PalmShapeLoss {
             transverse: Some(ArcTarget::new([0.10, 0.05], 1.0).unwrap()),
             coronal: Some(ArcTarget::new([0.05, 0.10], 2.0).unwrap()),
-            thumb: None,
+            thumb_cmc: None,
         };
         let base_errors = Tensor::zeros([2], (Kind::Float, tch::Device::Cpu));
         let errors = loss.add_errors(base_errors, &points, [Handedness::Left, Handedness::Right], None);
@@ -140,31 +137,36 @@ mod tests {
         assert!(gradient.double_value(&[0, 13, 2]) < 0.0);
     }
 
-    /// Matches the viewer's palm-frame fixture and charges a known shift along the pinky direction.
+    /// Penalizes shifts of the thumb CMC within the palm plane on reference crops.
     #[test]
-    fn thumb_position_loss_matches_palm_frame_and_penalizes_a_pinkyward_shift() {
+    fn thumb_cmc_loss_uses_only_the_two_in_plane_distances() {
         let mut right = [[0.0_f32; 3]; 21];
         right[5] = [-2.0, 5.0, 0.0];
         right[17] = [2.0, 5.0, 0.0];
-        right[1..5].copy_from_slice(&[
-            [-0.8, 1.0, -0.8], [-2.0, 2.2, -1.6], [-2.8, 3.8, -2.4], [-3.2, 5.6, -2.8],
-        ]);
+        right[1] = [-0.8, 1.0, -0.8];
         let left = right.map(|[x, y, z]| [-2.0 * x + 1.0, 2.0 * y - 2.0, 2.0 * z + 3.0]);
         let mut shifted = right;
-        shifted[4][0] += 2.0;
-        let points = Tensor::from_slice([right, left, shifted, shifted].as_flattened().as_flattened())
-            .view([4, 21, 3]).set_requires_grad(true);
-        let target = [[0.30, -1.0, -0.20], [0.0, -0.7, -0.40], [-0.20, -0.30, -0.60], [-0.30, 0.15, -0.70]];
-        let loss = PalmShapeLoss { thumb: Some(ThumbPositionTarget::new(target, 1.0).unwrap()), ..Default::default() };
-        let base = Tensor::zeros([4], (Kind::Float, tch::Device::Cpu));
-        let mask = Tensor::from_slice(&[true, true, true, false]);
-        let errors = loss.add_errors(base, &points, [Handedness::Left, Handedness::Right, Handedness::Left, Handedness::Left], Some(&mask));
+        shifted[1][0] += 2.0;
+        shifted[1][1] += 1.0;
+        let mut out_of_plane = right;
+        out_of_plane[1][2] = 7.0;
+        out_of_plane[2..5].fill([1.0, 2.0, 3.0]);
+        let points = Tensor::from_slice([right, left, shifted, shifted, out_of_plane].as_flattened().as_flattened())
+            .view([5, 21, 3]).set_requires_grad(true);
+        let loss = PalmShapeLoss { thumb_cmc: Some(ThumbCmcTarget::new([0.30, -1.0], 1.0).unwrap()), ..Default::default() };
+        let base = Tensor::zeros([5], (Kind::Float, tch::Device::Cpu));
+        let mask = Tensor::from_slice(&[true, true, true, false, true]);
+        let errors = loss.add_errors(base, &points, [Handedness::Left; 5], Some(&mask));
         assert!(errors.double_value(&[0]) < 1e-10);
         assert!(errors.double_value(&[1]) < 1e-10);
-        assert!((errors.double_value(&[2]) - 0.0625).abs() < 1e-6);
+        let expected = 0.5_f64.powi(2) + 0.25_f64.powi(2);
+        assert!((errors.double_value(&[2]) - expected).abs() < 1e-6);
         assert_eq!(errors.double_value(&[3]), 0.0);
+        assert!(errors.double_value(&[4]) < 1e-10);
         errors.sum(Kind::Float).backward();
-        assert!(points.grad().double_value(&[2, 4, 0]) > 0.0);
-        assert_eq!(points.grad().double_value(&[3, 4, 0]), 0.0);
+        assert!(points.grad().double_value(&[2, 1, 0]) > 0.0);
+        assert!(points.grad().double_value(&[2, 1, 1]) > 0.0);
+        assert_eq!(points.grad().double_value(&[2, 1, 2]), 0.0);
+        assert_eq!(points.grad().double_value(&[3, 1, 0]), 0.0);
     }
 }

@@ -2,7 +2,7 @@
 
 use tch::{Kind, Tensor};
 
-use super::{Example, LANDMARK_COUNT, palm_shape::{ArcTarget, PalmShapeLoss, ThumbPositionTarget}};
+use super::{Example, LANDMARK_COUNT, palm_shape::{ArcTarget, PalmShapeLoss, ThumbCmcTarget}};
 
 /// One angle between two directed segments in MediaPipe landmark order.
 #[derive(Clone, Copy)]
@@ -118,9 +118,9 @@ impl ReferencePose {
         Ok(self)
     }
 
-    /// Adds mean palm-width coordinates in thumb CMC, MCP, IP and tip order.
-    pub fn with_thumb_position_loss(mut self, coordinates: [[f64; 3]; 4], weight: f64) -> Result<Self, String> {
-        self.palm_shape.thumb = Some(ThumbPositionTarget::new(coordinates, weight)?);
+    /// Sets the reference thumb CMC's across-palm and along-palm distances in palm widths.
+    pub fn with_thumb_cmc_in_plane_loss(mut self, coordinates: [f64; 2], weight: f64) -> Result<Self, String> {
+        self.palm_shape.thumb_cmc = Some(ThumbCmcTarget::new(coordinates, weight)?);
         Ok(self)
     }
 
@@ -161,7 +161,7 @@ impl ReferencePose {
             .mean_dim(&[1_i64][..], false, Kind::Float)
     }
 
-    /// Adds palm arcs for every crop and thumb position for crops supervised by the reference pose.
+    /// Adds palm arcs for every crop and the in-plane thumb CMC loss for crops supervised by the reference pose.
     pub(super) fn add_palm_shape_errors(
         &self, errors: Tensor, prediction: &Tensor, batch: &[Example<'_>], reference_mask: Option<&Tensor>,
     ) -> Tensor {
