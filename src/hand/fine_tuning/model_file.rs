@@ -1,5 +1,8 @@
 //! Reads and edits the metric head and final depthwise convolution in the bundled hand model's FlatBuffer.
 
+mod widening;
+pub(super) use widening::append_metric_features;
+
 use std::ops::Range;
 
 use half::f16;

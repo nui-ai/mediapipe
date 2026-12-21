@@ -34,6 +34,7 @@ keypoints, and rectangles of the returned palms. For each accepted hand,
 `Hand::landmark_input_source` identifies which detection or previous-frame
 hand supplied the crop. `landmark_input_rect` is the region sampled for this
 frame, and `rect_from_landmarks` is the candidate computed for the next frame.
+[Hand landmark crops across frames](hand-landmark-crops.md)
 
 The [face tracker walkthrough](face-tracking.md) describes the
 parallel face pipeline and its face presence gate.

@@ -4,6 +4,8 @@ mod angles;
 mod gradnorm;
 mod model_file;
 mod proportions;
+mod palm_shape;
+mod widened_depthwise;
 
 use std::path::Path;
 
@@ -19,6 +21,7 @@ use crate::{
 
 pub use self::angles::{AngleStatistics, ReferencePose, SegmentAngle};
 use self::gradnorm::ReferenceBalance;
+use self::widened_depthwise::ExtraDepthwise;
 pub use self::gradnorm::{ReferenceLossEpoch, ReferencePoseLoss};
 use self::model_file::ModelFile;
 pub use self::proportions::ProportionsLoss;
@@ -116,6 +119,8 @@ pub enum TrainingArchitecture {
     DepthwiseOnly,
     /// Trains the final shared depthwise convolution and the metric landmark head.
     DepthwiseAndMetricHead,
+    /// Trains the final depthwise convolution with 58 additional outputs feeding the metric head.
+    WidenedDepthwiseAndMetricHead,
 }
 
 enum ProportionsSupervision {
@@ -132,6 +137,7 @@ pub struct FineTuner {
     depthwise_bias: Tensor,
     head_weight: Tensor,
     head_bias: Tensor,
+    extra_depthwise: Option<ExtraDepthwise>,
     optimizer: nn::Optimizer,
     proportions_loss: Option<ProportionsSupervision>,
 }
@@ -162,8 +168,10 @@ impl FineTuner {
         let (train_depthwise, train_head) = match architecture {
             TrainingArchitecture::MetricHeadOnly => (false, true),
             TrainingArchitecture::DepthwiseOnly => (true, false),
-            TrainingArchitecture::DepthwiseAndMetricHead => (true, true),
+            TrainingArchitecture::DepthwiseAndMetricHead | TrainingArchitecture::WidenedDepthwiseAndMetricHead => (true, true),
         };
+        let extra_depthwise = (architecture == TrainingArchitecture::WidenedDepthwiseAndMetricHead)
+            .then(|| ExtraDepthwise::new(&root, &depthwise_weight, &depthwise_bias, &head_weight));
         let filters = Tensor::from_slice(&depthwise_weight).view([1, 3, 3, CHANNELS]).permute([3, 0, 1, 2]).contiguous();
         let depthwise_weight = root.add("depthwise_weight", filters, train_depthwise);
         let depthwise_bias = root.add("depthwise_bias", Tensor::from_slice(&depthwise_bias), train_depthwise);
@@ -180,6 +188,7 @@ impl FineTuner {
             depthwise_bias,
             head_weight,
             head_bias,
+            extra_depthwise,
             optimizer,
             proportions_loss: None,
         })
@@ -254,18 +263,17 @@ impl FineTuner {
         }
         let features: Vec<_> = batch.iter().map(|example| &example.crop.features).collect();
         let prediction = self.forward(&Tensor::cat(&features, 0));
-        let errors = match &mut self.proportions_loss {
-            Some(ProportionsSupervision::AllCrops(loss)) => loss.errors(&prediction) * loss.weight,
-            Some(ProportionsSupervision::ReferenceCrops { proportions, balance }) => {
-                let use_angles: Vec<_> = batch.iter()
-                    .map(|example| matches!(example.target, Target::ReferenceAngles)).collect();
-                let reference_frames = use_angles.iter().filter(|&&value| value).count();
-                let xyz_errors = xyz_errors(&prediction, batch);
-                if reference_frames == 0 {
-                    xyz_errors
-                } else {
-                    let use_angles = Tensor::from_slice(&use_angles);
-                    let angle = reference.errors(&prediction);
+        let errors = if let Some(ProportionsSupervision::AllCrops(loss)) = &self.proportions_loss {
+            loss.errors(&prediction) * loss.weight
+        } else {
+            let use_reference: Vec<_> = batch.iter()
+                .map(|example| matches!(example.target, Target::ReferenceAngles)).collect();
+            let reference_frames = use_reference.iter().filter(|&&value| value).count();
+            let xyz_errors = xyz_errors(&prediction, batch);
+            let reference_mask = (reference_frames != 0).then(|| Tensor::from_slice(&use_reference));
+            let supervised_errors = if let Some(use_reference) = &reference_mask {
+                let angle = reference.errors(&prediction);
+                let pose_errors = if let Some(ProportionsSupervision::ReferenceCrops { proportions, balance }) = &mut self.proportions_loss {
                     let ratio = proportions.errors(&prediction);
                     let [angle_weight, ratio_weight] = balance.weights;
                     let layer = if self.depthwise_weight.requires_grad() {
@@ -274,22 +282,20 @@ impl FineTuner {
                         [&self.head_weight, &self.head_bias]
                     };
                     balance.observe(
-                        [&angle.masked_select(&use_angles).mean(Kind::Float),
-                         &ratio.masked_select(&use_angles).mean(Kind::Float)],
+                        [&angle.masked_select(use_reference).mean(Kind::Float),
+                         &ratio.masked_select(use_reference).mean(Kind::Float)],
                         layer,
                         reference_frames,
                     )?;
-                    (angle * angle_weight + ratio * ratio_weight).where_self(&use_angles, &xyz_errors)
-                }
-            }
-            None => {
-                let use_angles: Vec<_> = batch
-                    .iter()
-                    .map(|example| matches!(example.target, Target::ReferenceAngles))
-                    .collect();
-                let xyz_errors = xyz_errors(&prediction, batch);
-                reference.errors(&prediction).where_self(&Tensor::from_slice(&use_angles), &xyz_errors)
-            }
+                    angle * angle_weight + ratio * ratio_weight
+                } else {
+                    angle
+                };
+                pose_errors.where_self(use_reference, &xyz_errors)
+            } else {
+                xyz_errors
+            };
+            reference.add_palm_shape_errors(supervised_errors, &prediction, batch, reference_mask.as_ref())
         };
         let weights: Vec<_> = batch.iter().map(|example| example.weight).collect();
         let loss = (errors * Tensor::from_slice(&weights)).mean(Kind::Float);
@@ -310,7 +316,7 @@ impl FineTuner {
 
     /// Returns raw metric XYZ in the crop coordinate frame.
     fn forward(&self, features: &Tensor) -> Tensor {
-        features
+        let metric = features
             .conv2d(
                 &self.depthwise_weight,
                 Some(&self.depthwise_bias),
@@ -321,8 +327,12 @@ impl FineTuner {
             )
             .relu6()
             .mean_dim(&[2_i64, 3][..], false, Kind::Float)
-            .linear(&self.head_weight, Some(&self.head_bias))
-            .view([-1, LANDMARK_COUNT as i64, 3])
+            .linear(&self.head_weight, Some(&self.head_bias));
+        let metric = match &self.extra_depthwise {
+            Some(extra) => metric + extra.metric_correction(features),
+            None => metric,
+        };
+        metric.view([-1, LANDMARK_COUNT as i64, 3])
     }
 
     /// Borrows the complete landmark model from before any training updates.
@@ -345,7 +355,11 @@ impl FineTuner {
         ]
         .map(|tensor| Vec::<f32>::try_from(&tensor).map_err(|error| error.to_string()));
         let [a, b, c, d] = parameters;
-        self.model.with_weights([a?, b?, c?, d?])
+        let model = self.model.with_weights([a?, b?, c?, d?])?;
+        match &self.extra_depthwise {
+            Some(extra) => extra.export(model),
+            None => Ok(model),
+        }
     }
 }
 

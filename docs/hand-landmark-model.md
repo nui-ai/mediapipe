@@ -3,7 +3,8 @@
 [`hand_landmark_full.tflite`](../mediapipe/modules/hand_landmark/hand_landmark_full.tflite)
 estimates landmarks for one hand from a prepared crop. The tracker selects the
 crop using a palm detection or a tracking rectangle from the preceding frame.
-The palm detector runs as a separate model. [Tracker and landmark model](../src/hand.rs)
+The palm detector runs as a separate model.
+[Hand landmark crops across frames](hand-landmark-crops.md) · [Tracker and landmark model](../src/hand.rs)
 
 ## Model inputs and outputs
 

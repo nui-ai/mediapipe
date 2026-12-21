@@ -101,6 +101,7 @@ become unavailable.
 
 ## Tracking and geometry
 
+- [Hand landmark crops across frames](docs/hand-landmark-crops.md)
 - [Hand landmark model architecture](docs/hand-landmark-model.md)
 - [Face detection, landmark inference, and region reuse](docs/face-tracking.md)
 - [Face landmark coordinates and pose](docs/face-landmark-geometry.md)

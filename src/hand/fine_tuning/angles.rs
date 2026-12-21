@@ -2,7 +2,7 @@
 
 use tch::{Kind, Tensor};
 
-use super::LANDMARK_COUNT;
+use super::{Example, LANDMARK_COUNT, palm_shape::{ArcTarget, PalmShapeLoss, ThumbPositionTarget}};
 
 /// One angle between two directed segments in MediaPipe landmark order.
 #[derive(Clone, Copy)]
@@ -28,12 +28,13 @@ pub struct AngleStatistics {
     pub population_variance_degrees_squared: f64,
 }
 
-/// Holds mean angles from verified target-pose views and their descriptive statistics.
+/// Holds mean angles and optional palm-relative targets from verified target-pose views.
 pub struct ReferencePose {
     angles: Vec<AngleStatistics>,
     cosines: Tensor,
     /// Each segment has a start and end index tensor in angle order.
     segment_indices: [[Tensor; 2]; 2],
+    palm_shape: PalmShapeLoss,
 }
 
 impl ReferencePose {
@@ -101,7 +102,26 @@ impl ReferencePose {
             angles,
             cosines: Tensor::from_slice(&cosines),
             segment_indices,
+            palm_shape: PalmShapeLoss::default(),
         })
+    }
+
+    /// Adds signed depth targets for the middle and ring MCPs on every crop, measured in palm breadths.
+    pub fn with_transverse_arch_loss(mut self, mean_offsets: [f64; 2], weight: f64) -> Result<Self, String> {
+        self.palm_shape.transverse = Some(ArcTarget::new(mean_offsets, weight)?);
+        Ok(self)
+    }
+
+    /// Adds in-plane targets for the middle and ring MCPs on every crop, positive toward the fingertips.
+    pub fn with_coronal_arc_loss(mut self, mean_offsets: [f64; 2], weight: f64) -> Result<Self, String> {
+        self.palm_shape.coronal = Some(ArcTarget::new(mean_offsets, weight)?);
+        Ok(self)
+    }
+
+    /// Adds mean palm-width coordinates in thumb CMC, MCP, IP and tip order.
+    pub fn with_thumb_position_loss(mut self, coordinates: [[f64; 3]; 4], weight: f64) -> Result<Self, String> {
+        self.palm_shape.thumb = Some(ThumbPositionTarget::new(coordinates, weight)?);
+        Ok(self)
     }
 
     /// Lists the measurements in the order used for the training targets.
@@ -139,6 +159,15 @@ impl ReferencePose {
         (cosines - &self.cosines)
             .square()
             .mean_dim(&[1_i64][..], false, Kind::Float)
+    }
+
+    /// Adds palm arcs for every crop and thumb position for crops supervised by the reference pose.
+    pub(super) fn add_palm_shape_errors(
+        &self, errors: Tensor, prediction: &Tensor, batch: &[Example<'_>], reference_mask: Option<&Tensor>,
+    ) -> Tensor {
+        self.palm_shape.add_errors(
+            errors, prediction, batch.iter().map(|example| example.crop.original_prediction.handedness), reference_mask,
+        )
     }
 }
 
