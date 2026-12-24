@@ -1,13 +1,12 @@
 //! Adds depthwise filters over selected frozen channels and feeds their pooled values to the metric head.
 
 use super::{CHANNELS, COORDINATES, model_file::append_metric_features};
+use std::num::NonZeroUsize;
 use tch::{Device, Kind, Tensor, nn};
-
-const EXTRA_CHANNELS: usize = 58;
 
 /// Owns the added filters and their connections to the metric head.
 pub(super) struct ExtraDepthwise {
-    channels: [u32; EXTRA_CHANNELS],
+    channels: Vec<u32>,
     indices: Tensor,
     filters: Tensor,
     bias: Tensor,
@@ -15,8 +14,8 @@ pub(super) struct ExtraDepthwise {
 }
 
 impl ExtraDepthwise {
-    /// Copies filters and biases for the channels with the largest original metric-head weight norms.
-    pub(super) fn new(root: &nn::Path<'_>, weights: &[f32], biases: &[f32], head: &[f32]) -> Self {
+    /// Copies the requested number of filters and biases with the largest original metric-head weight norms.
+    pub(super) fn new(root: &nn::Path<'_>, weights: &[f32], biases: &[f32], head: &[f32], extra_channels: NonZeroUsize) -> Self {
         let channels = CHANNELS as usize;
         let mut importance = vec![0.0_f64; channels];
         for row in head.chunks_exact(channels) {
@@ -26,16 +25,18 @@ impl ExtraDepthwise {
         }
         let mut ranked: Vec<_> = (0..channels).collect();
         ranked.sort_by(|&a, &b| importance[b].total_cmp(&importance[a]));
-        let channels_to_copy: [usize; EXTRA_CHANNELS] = ranked[..EXTRA_CHANNELS].try_into().unwrap();
-        let new_filters: Vec<_> = channels_to_copy.into_iter()
+        let channels_to_copy = &ranked[..extra_channels.get()];
+        let new_filters: Vec<_> = channels_to_copy.iter().copied()
             .flat_map(|channel| (0..9).map(move |position| weights[position * channels + channel]))
             .collect();
-        let count = EXTRA_CHANNELS as i64;
+        let count = extra_channels.get() as i64;
+        let indices: Vec<_> = channels_to_copy.iter().map(|&channel| channel as i64).collect();
+        let new_biases: Vec<_> = channels_to_copy.iter().map(|&channel| biases[channel]).collect();
         Self {
-            channels: channels_to_copy.map(|channel| channel as u32),
-            indices: Tensor::from_slice(&channels_to_copy.map(|channel| channel as i64)),
+            channels: channels_to_copy.iter().map(|&channel| channel as u32).collect(),
+            indices: Tensor::from_slice(&indices),
             filters: root.add("extra_depthwise_filters", Tensor::from_slice(&new_filters).view([count, 1, 3, 3]), true),
-            bias: root.add("extra_depthwise_bias", Tensor::from_slice(&channels_to_copy.map(|channel| biases[channel])), true),
+            bias: root.add("extra_depthwise_bias", Tensor::from_slice(&new_biases), true),
             head: root.add("extra_metric_weights", Tensor::zeros([COORDINATES, count], (Kind::Float, Device::Cpu)), true),
         }
     }
@@ -43,7 +44,7 @@ impl ExtraDepthwise {
     /// Adds the new feature columns of the metric head as a separate linear contribution.
     pub(super) fn metric_correction(&self, features: &Tensor) -> Tensor {
         features.index_select(1, &self.indices)
-            .conv2d(&self.filters, Some(&self.bias), [1, 1], [1, 1], [1, 1], EXTRA_CHANNELS as i64)
+            .conv2d(&self.filters, Some(&self.bias), [1, 1], [1, 1], [1, 1], self.channels.len() as i64)
             .relu6()
             .mean_dim(&[2_i64, 3][..], false, Kind::Float)
             .linear::<&Tensor>(&self.head, None)
@@ -63,10 +64,10 @@ impl ExtraDepthwise {
 mod tests {
     use super::super::{FineTuner, TrainingArchitecture, crop_features};
     use crate::tflite::Runtime;
-    use std::path::Path;
+    use std::{num::NonZeroUsize, path::Path};
     use tch::{Kind, Reduction, Tensor};
 
-    /// Keeps all outputs at the bundled checkpoint initially and exports the learned metric contribution.
+    /// Preserves the baseline and exports the learned metric contribution at the preset and a custom width.
     #[test]
     #[cfg_attr(not(feature = "bundled-runtime"), ignore = "requires NUI_TEST_TFLITE_LIBRARY")]
     fn widened_filters_preserve_baseline_and_learn_in_the_exported_graph() {
@@ -78,8 +79,20 @@ mod tests {
             #[cfg(not(feature = "bundled-runtime"))]
             { panic!("set NUI_TEST_TFLITE_LIBRARY") }
         };
+        for extra_channels in [NonZeroUsize::new(29).unwrap(), TrainingArchitecture::DEFAULT_EXTRA_DEPTHWISE_CHANNELS] {
+            verify_widened_training(&runtime, extra_channels);
+        }
+    }
+
+    /// Checks the extra filters, gradients, and TFLite inference for one selected width.
+    fn verify_widened_training(runtime: &Runtime, extra_channels: NonZeroUsize) {
         let assets = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut trainer = FineTuner::with_architecture(&runtime, assets, 0.001, TrainingArchitecture::WidenedDepthwiseAndMetricHead).unwrap();
+        let architecture = TrainingArchitecture::WidenedDepthwiseAndMetricHead { extra_channels };
+        let mut trainer = FineTuner::with_architecture(runtime, assets, 0.001, architecture).unwrap();
+        let extra = trainer.extra_depthwise.as_ref().unwrap();
+        let count = extra_channels.get() as i64;
+        assert_eq!(extra.filters.size(), [count, 1, 3, 3]);
+        assert_eq!(extra.head.size(), [super::COORDINATES, count]);
         let crop: Vec<_> = (0..224 * 224 * 3).map(|i| ((i * 37 + i / 79) % 256) as f32 / 255.0).collect();
         let infer = |model: Vec<u8>| runtime.open_bytes(model, 1).unwrap().invoke(&crop).unwrap();
         let original = infer(trainer.original_tflite().to_vec());

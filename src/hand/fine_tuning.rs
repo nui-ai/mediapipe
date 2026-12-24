@@ -5,9 +5,10 @@ mod gradnorm;
 mod model_file;
 mod proportions;
 mod palm_shape;
+mod single_pose;
 mod widened_depthwise;
 
-use std::path::Path;
+use std::{num::NonZeroUsize, path::Path};
 
 use tch::{
     Device, Kind, Tensor,
@@ -20,6 +21,7 @@ use crate::{
 };
 
 pub use self::angles::{AngleStatistics, ReferencePose, SegmentAngle};
+pub use self::single_pose::SinglePoseAngles;
 use self::gradnorm::ReferenceBalance;
 use self::widened_depthwise::ExtraDepthwise;
 pub use self::gradnorm::{ReferenceLossEpoch, ReferencePoseLoss};
@@ -119,8 +121,16 @@ pub enum TrainingArchitecture {
     DepthwiseOnly,
     /// Trains the final shared depthwise convolution and the metric landmark head.
     DepthwiseAndMetricHead,
-    /// Trains the final depthwise convolution with 58 additional outputs feeding the metric head.
-    WidenedDepthwiseAndMetricHead,
+    /// Trains both layers with the given number of extra depthwise outputs feeding the metric head.
+    WidenedDepthwiseAndMetricHead { extra_channels: NonZeroUsize },
+}
+
+impl TrainingArchitecture {
+    /// The channel count used by the widened preset.
+    pub const DEFAULT_EXTRA_DEPTHWISE_CHANNELS: NonZeroUsize = NonZeroUsize::new(58).unwrap();
+
+    /// Widening copies at most one additional filter from each original depthwise channel.
+    pub const MAX_EXTRA_DEPTHWISE_CHANNELS: usize = CHANNELS as usize;
 }
 
 enum ProportionsSupervision {
@@ -148,7 +158,7 @@ impl FineTuner {
         Self::with_architecture(runtime, assets, learning_rate, TrainingArchitecture::DepthwiseAndMetricHead)
     }
 
-    /// Loads the bundled graph and initializes AdamW for the selected trainable layers.
+    /// Loads the bundled graph and initializes AdamW for the selected layers and width.
     pub fn with_architecture(
         runtime: &Runtime,
         assets: &Path,
@@ -165,13 +175,19 @@ impl FineTuner {
         let [depthwise_weight, depthwise_bias, head_weight, head_bias] = model.weights();
         let variables = nn::VarStore::new(Device::Cpu);
         let root = variables.root();
-        let (train_depthwise, train_head) = match architecture {
-            TrainingArchitecture::MetricHeadOnly => (false, true),
-            TrainingArchitecture::DepthwiseOnly => (true, false),
-            TrainingArchitecture::DepthwiseAndMetricHead | TrainingArchitecture::WidenedDepthwiseAndMetricHead => (true, true),
+        let (train_depthwise, train_head, extra_depthwise) = match architecture {
+            TrainingArchitecture::MetricHeadOnly => (false, true, None),
+            TrainingArchitecture::DepthwiseOnly => (true, false, None),
+            TrainingArchitecture::DepthwiseAndMetricHead => (true, true, None),
+            TrainingArchitecture::WidenedDepthwiseAndMetricHead { extra_channels } => {
+                let max = TrainingArchitecture::MAX_EXTRA_DEPTHWISE_CHANNELS;
+                if extra_channels.get() > max {
+                    return Err(format!("cannot add {extra_channels} depthwise channels when only {max} original channels can be copied"));
+                }
+                let extra = ExtraDepthwise::new(&root, &depthwise_weight, &depthwise_bias, &head_weight, extra_channels);
+                (true, true, Some(extra))
+            }
         };
-        let extra_depthwise = (architecture == TrainingArchitecture::WidenedDepthwiseAndMetricHead)
-            .then(|| ExtraDepthwise::new(&root, &depthwise_weight, &depthwise_bias, &head_weight));
         let filters = Tensor::from_slice(&depthwise_weight).view([1, 3, 3, CHANNELS]).permute([3, 0, 1, 2]).contiguous();
         let depthwise_weight = root.add("depthwise_weight", filters, train_depthwise);
         let depthwise_bias = root.add("depthwise_bias", Tensor::from_slice(&depthwise_bias), train_depthwise);
@@ -299,11 +315,16 @@ impl FineTuner {
         };
         let weights: Vec<_> = batch.iter().map(|example| example.weight).collect();
         let loss = (errors * Tensor::from_slice(&weights)).mean(Kind::Float);
+        self.optimize(&loss)
+    }
+
+    /// Applies one scalar batch loss to the current trainable layers.
+    fn optimize(&mut self, loss: &Tensor) -> Result<f64, String> {
         let value = loss.double_value(&[]);
         if !value.is_finite() {
             return Err("fine-tuning loss is not finite".to_owned());
         }
-        self.optimizer.backward_step(&loss);
+        self.optimizer.backward_step(loss);
         Ok(value)
     }
 
