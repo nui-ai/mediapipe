@@ -83,8 +83,8 @@ pub(super) fn build(root: &Path, output: &Path) -> Result<(), Box<dyn std::error
     stage_file(&output.join(METADATA_FILE), &bundle.join(POSE_ASSET))?;
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=dylib=nui_tflite");
-    // Integration test executables use tracking_bundle/lib/ to find the shared library at runtime.
-    println!("cargo::rustc-link-arg-tests=-Wl,-rpath,{}", lib_dir.display());
+    // Both the fine-tuning unit tests and the integration tests load the bundled runtime.
+    println!("cargo::rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
     println!(
         "cargo:rustc-env=NUI_MEDIAPIPE_MODEL_ROOT={}",
         bundle.display()

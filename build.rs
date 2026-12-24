@@ -26,6 +26,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .protoc_executable(&protoc)
         .compile_protos(&[&schema], &[&geometry])?;
     encode_metadata(&protoc, &geometry, &schema, &metadata, &output)?;
+    #[cfg(all(feature = "fine-tuning", target_os = "linux"))]
+    {
+        // Cargo exposes torch-sys metadata only to its immediate dependents.
+        // Forward the directory so Core can set the trainer's runtime search path.
+        let lib_dir = std::env::var("DEP_TCH_LIBTORCH_LIB")?;
+        println!("cargo::rustc-link-arg=-Wl,-rpath,{lib_dir}");
+        println!("cargo::metadata=libtorch_lib_dir={lib_dir}");
+    }
     #[cfg(feature = "bundled-runtime")]
     tflite_runtime_build::build(&root, &output)?;
     Ok(())

@@ -30,19 +30,10 @@ bundled-runtime = []
 # fine-tuning currently uses TensorFlow Lite for running the layers frozen at fine-tuning,
 # and LibTorch through the `tch` crate for training the final layer/s of the model.
 #
-# At build time, choose how `torch-sys` finds a compatible LibTorch installation.
-#
-# - To provide the path directly, set `LIBTORCH` to the directory containing
-#   `include/` and `lib/`.
-# - To discover the path through Python, activate the environment where PyTorch
-#   is installed and set `LIBTORCH_USE_PYTORCH=1` before running Cargo.
-#
-# At runtime on Linux, if the executable cannot find the LibTorch shared
-# libraries, add their directory to `LD_LIBRARY_PATH`.
-#
-# Core's `fine-tune hand landmarks` RustRover configuration sets `LIBTORCH` to
-# the PyTorch package directory and `LD_LIBRARY_PATH` to its `lib/` directory.
-fine-tuning = ["dep:tch", "dep:half"]
+# On Linux, torch-sys downloads the matching CPU LibTorch distribution into
+# its Cargo build directory when it finds no local installation. Set LIBTORCH
+# to a directory containing include/ and lib/ to use an existing installation.
+fine-tuning = ["dep:tch", "dep:torch-sys", "dep:half"]
 
 [dependencies]
 libloading = "0.8.9"
@@ -50,6 +41,8 @@ nalgebra = { version = "=0.33.3", default-features = false, features = ["std"] }
 prost = "0.14.4"
 half = { version = "2.7.1", optional = true }
 tch = { version = "=0.27.0", optional = true }
+# Cargo exposes the LibTorch directory to build.rs through a direct torch-sys dependency.
+torch-sys = { version = "=0.27.0", optional = true, features = ["download-libtorch"] }
 
 [build-dependencies]
 prost-build = "0.14.4"
