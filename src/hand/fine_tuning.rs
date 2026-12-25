@@ -21,7 +21,7 @@ use crate::{
 };
 
 pub use self::angles::{AngleStatistics, ReferencePose, SegmentAngle};
-pub use self::single_pose::SinglePoseAngles;
+pub use self::single_pose::{SinglePoseAngles, SinglePoseReference};
 use self::gradnorm::ReferenceBalance;
 use self::widened_depthwise::ExtraDepthwise;
 pub use self::gradnorm::{ReferenceLossEpoch, ReferencePoseLoss};

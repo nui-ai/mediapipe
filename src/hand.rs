@@ -4,6 +4,8 @@
 //! and state owned by each tracker.
 
 mod palm;
+mod palm_shape;
+pub use palm_shape::PalmShape;
 #[cfg(feature = "fine-tuning")]
 pub mod fine_tuning;
 

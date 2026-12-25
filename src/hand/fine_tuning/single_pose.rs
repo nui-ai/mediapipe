@@ -1,10 +1,34 @@
 //! Differentiable hand-relative angles for training many recordings of individually fixed poses.
 
 use super::{FineTuner, LANDMARK_COUNT, TrainingCrop};
-use crate::hand::Handedness;
+use crate::hand::{Handedness, PalmShape, palm_shape::KNUCKLES};
 use tch::{Kind, Tensor};
 
 const ANGLE_COUNT: usize = 22;
+
+/// A recording's fixed joint-angle and palm-shape targets, measured on the same marked hands.
+#[derive(Clone, Copy, Debug)]
+pub struct SinglePoseReference {
+    pub angles: SinglePoseAngles,
+    pub palm: PalmShape,
+}
+
+impl SinglePoseReference {
+    /// Measures one marked frame before aggregating the references for its recording.
+    pub fn measure(points: &[[f32; 3]; LANDMARK_COUNT], side: Handedness) -> Result<Self, String> {
+        let angles = SinglePoseAngles::measure(points, side)?;
+        let palm = PalmShape::measure(points).ok_or("a marked frame has undefined palm shape")?;
+        Ok(Self { angles, palm })
+    }
+
+    /// Averages flexions around the first view and fits all palms to that same view before averaging.
+    pub fn mean(marked: &[Self]) -> Result<Self, String> {
+        let angles = SinglePoseAngles::mean(&marked.iter().map(|view| view.angles).collect::<Vec<_>>())?;
+        let palm = PalmShape::mean(&marked.iter().map(|view| view.palm).collect::<Vec<_>>())
+            .ok_or("cannot align the marked palms")?;
+        Ok(Self { angles, palm })
+    }
+}
 
 /// Angles in radians ordered by finger (index through pinky, MCP through DIP), adjacent spread,
 /// thumb CMC/MCP/IP, adjacent wrist rays and finally wrist–thumb CMC–index MCP.
@@ -72,6 +96,27 @@ mod tests {
         points
     }
 
+    /// The tensor objective and the viewer must measure the same rotation-independent deformation.
+    #[test]
+    fn palm_loss_matches_the_displayed_angle_and_has_finite_gradients() {
+        let original = hand();
+        let reference = PalmShape::measure(&original).unwrap();
+        let mut bunched = original;
+        bunched[9][0] += 0.6;
+        bunched[13][2] += 0.4;
+        let expected = PalmShape::measure(&bunched).unwrap().deviation_degrees(&reference).unwrap().to_radians().powi(2);
+        let rotated = original.map(|[x, y, z]| [2.0 * z, 2.0 * x, 2.0 * y]);
+        let points = Tensor::from_slice([bunched, rotated].as_flattened().as_flattened()).view([2, 21, 3]).set_requires_grad(true);
+        let loss = palm_loss(&points, &[reference; 2]).unwrap();
+        assert!((loss.double_value(&[]) - expected / 2.0).abs() < 1e-6);
+        loss.backward();
+        let gradient = points.grad();
+        assert_eq!(gradient.isfinite().all().int64_value(&[]), 1);
+        assert!(gradient.get(0).get(9).abs().max().double_value(&[]) > 1e-5);
+        assert_eq!(gradient.get(0).get(10).abs().max().double_value(&[]), 0.0);
+        assert!(gradient.get(1).abs().max().double_value(&[]) < 1e-6);
+    }
+
     /// A near-normal segment remains supervised by the full 22-angle objective.
     #[test]
     fn supports_steep_spread_and_mixed_recording_gradients() {
@@ -125,15 +170,16 @@ mod tests {
 }
 
 impl FineTuner {
-    /// Trains on all 22 angles of each recording's reference pose.
-    pub fn step_single_pose(&mut self, batch: &[(&TrainingCrop, &SinglePoseAngles)]) -> Result<f64, String> {
+    /// Adds squared palm-shape deviation in radians to the mean cosine loss over 22 angles.
+    pub fn step_single_pose(&mut self, batch: &[(&TrainingCrop, &SinglePoseReference)]) -> Result<f64, String> {
         if batch.is_empty() { return Err("a single pose batch requires at least one crop".to_owned()); }
         let features: Vec<_> = batch.iter().map(|(crop, _)| &crop.features).collect();
         let sides: Vec<_> = batch.iter().map(|(crop, _)| crop.original_prediction().handedness).collect();
-        let targets: Vec<_> = batch.iter().flat_map(|(_, reference)| reference.0).collect();
+        let targets: Vec<_> = batch.iter().flat_map(|(_, reference)| reference.angles.0).collect();
+        let palms: Vec<_> = batch.iter().map(|(_, reference)| reference.palm).collect();
         let points = self.forward(&Tensor::cat(&features, 0));
         let targets = Tensor::from_slice(&targets).view([-1, ANGLE_COUNT as i64]);
-        let loss = angle_loss(&angles(&points, &sides), &targets);
+        let loss = angle_loss(&angles(&points, &sides), &targets) + palm_loss(&points, &palms)?;
         self.optimize(&loss)
     }
 }
@@ -141,6 +187,24 @@ impl FineTuner {
 /// Averages the squared cosine difference over every angle and crop in the batch.
 fn angle_loss(predictions: &Tensor, targets: &Tensor) -> Tensor {
     (predictions.cos() - targets.cos()).square().mean(Kind::Float)
+}
+
+/// Fits one rotation per crop, then differentiates the residual and the common scale.
+/// At the optimum the first derivative with respect to rotation vanishes. Holding the fit
+/// fixed avoids differentiating the SVD even when the palm is nearly collinear.
+fn palm_loss(points: &Tensor, references: &[PalmShape]) -> Result<Tensor, String> {
+    let indices = Tensor::from_slice(&KNUCKLES.map(|i| i as i64));
+    let rays = (points.index_select(1, &indices) - points.narrow(1, 0, 1)).flatten(1, 2);
+    let normalized = &rays / rays.norm_scalaropt_dim(2.0, [1], true).clamp_min(1e-8);
+    let mut views = vec![[0.0_f64; 12]; references.len()];
+    let count = views.len() * 12;
+    normalized.detach().to_kind(Kind::Double).copy_data(views.as_flattened_mut(), count);
+    for (view, reference) in views.iter_mut().zip(references) {
+        *view = reference.aligned_target(view).ok_or("cannot align predicted palm with the reference")?;
+    }
+    let aligned = Tensor::from_slice(views.as_flattened()).view([-1, 12]).to_kind(Kind::Float);
+    let chord = (&normalized - aligned).norm_scalaropt_dim(2.0, [1], false);
+    Ok(((chord * 0.5).asin() * 2.0).square().mean(Kind::Float))
 }
 
 /// Reduces the last axis of a batch of three-dimensional vectors.
