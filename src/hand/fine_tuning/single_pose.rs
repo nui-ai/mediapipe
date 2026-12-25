@@ -5,6 +5,9 @@ use crate::hand::Handedness;
 use tch::{Kind, Tensor};
 
 const ANGLE_COUNT: usize = 22;
+// One-off diagnostic. Set to false to train on all 22 angles again.
+const INDEX_PIP_ONLY: bool = true;
+const INDEX_PIP: i64 = 1; // The first three columns are index MCP, PIP and DIP flexion.
 
 /// Angles in radians ordered by finger (index through pinky, MCP through DIP), adjacent spread,
 /// thumb CMC/MCP/IP, adjacent wrist rays and finally wrist–thumb CMC–index MCP.
@@ -72,7 +75,7 @@ mod tests {
         points
     }
 
-    /// A near-normal segment remains supervised and gradients reach all finger chains.
+    /// A near-normal segment remains supervised by the full 22-angle objective.
     #[test]
     fn supports_steep_spread_and_mixed_recording_gradients() {
         let a = hand();
@@ -96,6 +99,23 @@ mod tests {
         assert!(gradient.abs().sum(Kind::Float).double_value(&[]) > 0.0);
     }
 
+    /// Only index PIP contributes to the diagnostic, with equal weight per crop.
+    #[test]
+    fn index_pip_loss_ignores_other_angles_and_averages_over_crops() {
+        let mut values = [[1.0_f32; ANGLE_COUNT]; 2];
+        values[0][1] = 0.25;
+        values[1][1] = -0.5;
+        let predictions = Tensor::from_slice(values.as_flattened()).view([2, 22]).set_requires_grad(true);
+        let targets = Tensor::zeros_like(&predictions);
+        let loss = index_pip_loss(&predictions, &targets);
+        assert!((loss.double_value(&[]) - 0.15625).abs() < 1e-6);
+        loss.backward();
+        let mut expected = [[0.0_f32; ANGLE_COUNT]; 2];
+        expected[0][1] = 0.25;
+        expected[1][1] = -0.5;
+        assert!(predictions.grad().allclose(&Tensor::from_slice(expected.as_flattened()).view([2, 22]), 1e-5, 1e-6, false));
+    }
+
     /// Signed palmward flexion survives a mirror and an exchange of hand labels.
     #[test]
     fn flexion_is_signed_and_pose_is_view_independent() {
@@ -111,7 +131,7 @@ mod tests {
 }
 
 impl FineTuner {
-    /// Updates the trainable layers using each crop's recording-specific mean pose.
+    /// Trains on the selected angles of each recording's reference while evaluation measures all 22.
     pub fn step_single_pose(&mut self, batch: &[(&TrainingCrop, &SinglePoseAngles)]) -> Result<f64, String> {
         if batch.is_empty() { return Err("a single pose batch requires at least one crop".to_owned()); }
         let features: Vec<_> = batch.iter().map(|(crop, _)| &crop.features).collect();
@@ -119,9 +139,19 @@ impl FineTuner {
         let targets: Vec<_> = batch.iter().flat_map(|(_, reference)| reference.0).collect();
         let points = self.forward(&Tensor::cat(&features, 0));
         let targets = Tensor::from_slice(&targets).view([-1, ANGLE_COUNT as i64]);
-        let loss = angle_loss(&angles(&points, &sides), &targets);
+        let predictions = angles(&points, &sides);
+        let loss = if INDEX_PIP_ONLY {
+            index_pip_loss(&predictions, &targets)
+        } else {
+            angle_loss(&predictions, &targets)
+        };
         self.optimize(&loss)
     }
+}
+
+/// Selects the index finger's middle joint before averaging, so its loss is not divided by 22.
+fn index_pip_loss(predictions: &Tensor, targets: &Tensor) -> Tensor {
+    angle_loss(&predictions.select(1, INDEX_PIP), &targets.select(1, INDEX_PIP))
 }
 
 /// Uses the shortest signed turn, including when flexion crosses the ±π boundary.
