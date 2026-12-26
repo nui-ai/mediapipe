@@ -202,12 +202,99 @@ mod tests {
         assert!(original.0[0] > 0.0);
         assert!((backward.0[0] + original.0[0]).abs() < 1e-6);
     }
+    /// Saved readings must keep each crop's own target, match the hinge reduction and ignore common hand scale.
+    #[test]
+    fn checkpoint_measurements_follow_the_batch_order_and_calibration() {
+        let a = hand();
+        let mut b = a;
+        b[5][2] += 0.5;
+        b[8][1] += 0.6;
+        let side = Handedness::Right;
+        let target = SinglePoseReference::measure(&a, side).unwrap();
+        let other = SinglePoseReference::measure(&b, side).unwrap();
+        let segments = [([5, 6], 1.0), ([6, 7], 1.0)];
+        let ratios = super::super::ProportionsLoss::new(&segments, 0.25).unwrap();
+        let scaled = a.map(|point| point.map(|v| v * 3.0));
+        let batch = [(&a, side, &target), (&b, side, &target), (&scaled, side, &target)];
+        let readings = measure_single_pose(&batch, Some(&ratios)).unwrap();
+        assert!(readings[0].pose_rms_degrees < 1e-4 && readings[1].pose_rms_degrees > 1.0);
+        assert!(readings[1].palm_degrees > 1.0);
+        assert!((readings[0].proportions_log_rms.unwrap() - readings[2].proportions_log_rms.unwrap()).abs() < 1e-6);
+        let same = measure_single_pose(&[(&b, side, &other)], None).unwrap()[0];
+        assert!(same.pose_rms_degrees < 1e-4 && same.palm_degrees < 1e-4);
+        assert!(same.proportions_log_rms.is_none());
+        let points = Tensor::from_slice(b.as_flattened()).view([1, 21, 3]);
+        let (_, sideways) = pose_angles(&points, &[side]);
+        let expected = hinge_loss(&sideways).double_value(&[]).sqrt().to_degrees();
+        assert!((same.sideways_rms_degrees - expected).abs() < 1e-5);
+    }
+}
+
+/// Unweighted component means and the scalar sent to AdamW, before one optimizer step.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SinglePoseLoss {
+    pub pose: f64,
+    pub palm: f64,
+    pub sideways: f64,
+    pub proportions: Option<f64>,
+    pub total: f64,
+}
+
+/// Recording-relative errors for one saved prediction. Angles are in degrees for display.
+#[derive(Clone, Copy, Debug)]
+pub struct PoseReading {
+    pub pose_rms_degrees: f64,
+    pub palm_degrees: f64,
+    pub sideways_rms_degrees: f64,
+    pub proportions_log_rms: Option<f64>,
+}
+
+/// Measures a batch of saved 3D predictions without taking an optimizer step.
+/// Each reference follows its prediction, which may be from a different recording than its neighbors.
+pub fn measure_single_pose(
+    batch: &[(&[[f32; 3]; LANDMARK_COUNT], Handedness, &SinglePoseReference)],
+    proportions: Option<&super::ProportionsLoss>,
+) -> Result<Vec<PoseReading>, String> {
+    if batch.is_empty() { return Ok(Vec::new()); }
+    let xyz: Vec<_> = batch.iter().flat_map(|(points, _, _)| points.as_flattened().iter().copied()).collect();
+    let points = Tensor::from_slice(&xyz).view([-1, LANDMARK_COUNT as i64, 3]);
+    let sides: Vec<_> = batch.iter().map(|(_, side, _)| *side).collect();
+    let (pose, sideways) = pose_angles(&points, &sides);
+    let targets: Vec<_> = batch.iter().flat_map(|(_, _, reference)| reference.angles.0).collect();
+    let delta = pose - Tensor::from_slice(&targets).view([-1, ANGLE_COUNT as i64]);
+    let rms = |angles: Tensor| angles.square().mean_dim(&[1_i64][..], false, Kind::Float).sqrt();
+    let angle = rms(delta.sin().atan2(&delta.cos()));
+    let bend = rms(sideways);
+    let ratios = proportions.map(|fit| fit.errors(&points).sqrt());
+    batch.iter().enumerate().map(|(i, (landmarks, _, reference))| {
+        let palm = PalmShape::measure(landmarks).and_then(|palm| palm.deviation_degrees(&reference.palm))
+            .ok_or_else(|| format!("cannot measure palm in crop {i}"))?;
+        let scalar = |t: &Tensor| t.double_value(&[i as i64]);
+        let reading = PoseReading {
+            pose_rms_degrees: scalar(&angle).to_degrees(),
+            palm_degrees: palm,
+            sideways_rms_degrees: scalar(&bend).to_degrees(),
+            proportions_log_rms: ratios.as_ref().map(scalar),
+        };
+        if !reading.pose_rms_degrees.is_finite() || !reading.sideways_rms_degrees.is_finite()
+            || reading.proportions_log_rms.is_some_and(|value| !value.is_finite())
+        {
+            return Err(format!("non-finite checkpoint measurement in crop {i}"));
+        }
+        Ok(reading)
+    }).collect()
 }
 
 impl FineTuner {
-    /// Adds the mean squared sideways bend at the eight PIPs and DIPs to the pose and palm losses.
-    /// Each family has unit weight. The sideways angles use radians and have a fixed zero target.
+    /// Trains on the three unit-weight families without personalized proportions.
     pub fn step_single_pose(&mut self, batch: &[(&TrainingCrop, &SinglePoseReference)]) -> Result<f64, String> {
+        Ok(self.step_single_pose_with_losses(batch, None)?.total)
+    }
+
+    /// Reports the same unweighted terms used in the graph, with optional scale-independent supervision on every crop.
+    pub fn step_single_pose_with_losses(
+        &mut self, batch: &[(&TrainingCrop, &SinglePoseReference)], proportions: Option<&super::ProportionsLoss>,
+    ) -> Result<SinglePoseLoss, String> {
         if batch.is_empty() { return Err("a single pose batch requires at least one crop".to_owned()); }
         let features: Vec<_> = batch.iter().map(|(crop, _)| &crop.features).collect();
         let sides: Vec<_> = batch.iter().map(|(crop, _)| crop.original_prediction().handedness).collect();
@@ -216,8 +303,22 @@ impl FineTuner {
         let points = self.forward(&Tensor::cat(&features, 0));
         let targets = Tensor::from_slice(&targets).view([-1, ANGLE_COUNT as i64]);
         let (pose, sideways) = pose_angles(&points, &sides);
-        let loss = angle_loss(&pose, &targets) + palm_loss(&points, &palms)? + hinge_loss(&sideways);
-        self.optimize(&loss)
+        let pose = angle_loss(&pose, &targets);
+        let palm = palm_loss(&points, &palms)?;
+        let sideways = hinge_loss(&sideways);
+        let mut loss = &pose + &palm + &sideways;
+        let ratios = proportions.map(|fit| {
+            let raw = fit.errors(&points).mean(Kind::Float);
+            loss += &raw * fit.weight;
+            raw.double_value(&[])
+        });
+        Ok(SinglePoseLoss {
+            pose: pose.double_value(&[]),
+            palm: palm.double_value(&[]),
+            sideways: sideways.double_value(&[]),
+            proportions: ratios,
+            total: self.optimize(&loss)?,
+        })
     }
 }
 
