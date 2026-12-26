@@ -45,13 +45,7 @@ impl PalmShape {
     /// Kabsch fit with the wrist fixed. Correct the least singular direction to exclude reflections.
     pub(super) fn rotation_to(&self, target: &Self) -> Option<Matrix3<f64>> {
         let covariance = target.0 * self.0.transpose();
-        let svd = covariance.try_svd(true, true, f64::EPSILON, 128)?;
-        let mut u = svd.u?;
-        let v_t = svd.v_t?;
-        if u.determinant() * v_t.determinant() < 0.0 {
-            u.column_mut(2).scale_mut(-1.0);
-        }
-        Some(u * v_t)
+        proper_rotation(covariance)
     }
 
     /// Finds the rotated reference closest to the normalized prediction, treated as four columns.
@@ -62,6 +56,18 @@ impl PalmShape {
         let aligned = self.rotation_to(&normalized)? * self.0;
         Some(std::array::from_fn(|i| aligned[i]))
     }
+}
+
+/// Finds the least-squares proper rotation for target times source transpose.
+/// A negative determinant requires flipping the least singular direction to exclude reflections.
+pub(super) fn proper_rotation(covariance: Matrix3<f64>) -> Option<Matrix3<f64>> {
+    let svd = covariance.try_svd(true, true, f64::EPSILON, 128)?;
+    let mut u = svd.u?;
+    let v_t = svd.v_t?;
+    if u.determinant() * v_t.determinant() < 0.0 {
+        u.column_mut(2).scale_mut(-1.0);
+    }
+    Some(u * v_t)
 }
 
 #[cfg(test)]

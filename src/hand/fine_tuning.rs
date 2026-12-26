@@ -1,5 +1,6 @@
 //! Fine-tunes the metric landmark output of MediaPipe Full on CPU.
 
+mod alignment;
 mod angles;
 mod gradnorm;
 mod model_file;

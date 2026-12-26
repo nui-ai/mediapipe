@@ -1,4 +1,6 @@
-//! Fits each crop to its recording’s reference pose and measures sideways bend at the eight non-thumb finger hinges.
+//! Fits the complete 3D prediction to each recording's marked hand and reports the other pose terms separately.
+
+use super::alignment;
 
 use super::{FineTuner, LANDMARK_COUNT, TrainingCrop};
 use crate::hand::{Handedness, PalmShape, palm_shape::KNUCKLES};
@@ -11,6 +13,8 @@ const ANGLE_COUNT: usize = 22;
 pub struct SinglePoseReference {
     pub angles: SinglePoseAngles,
     pub palm: PalmShape,
+    /// Centered 3D landmarks in the recording's reference scale.
+    landmarks: alignment::Reference,
 }
 
 impl SinglePoseReference {
@@ -18,7 +22,7 @@ impl SinglePoseReference {
     pub fn measure(points: &[[f32; 3]; LANDMARK_COUNT], side: Handedness) -> Result<Self, String> {
         let angles = SinglePoseAngles::measure(points, side)?;
         let palm = PalmShape::measure(points).ok_or("a marked frame has undefined palm shape")?;
-        Ok(Self { angles, palm })
+        Ok(Self { angles, palm, landmarks: alignment::Reference::new(points)? })
     }
 
     /// Averages flexions around the first view and fits all palms to that same view before averaging.
@@ -26,7 +30,8 @@ impl SinglePoseReference {
         let angles = SinglePoseAngles::mean(&marked.iter().map(|view| view.angles).collect::<Vec<_>>())?;
         let palm = PalmShape::mean(&marked.iter().map(|view| view.palm).collect::<Vec<_>>())
             .ok_or("cannot align the marked palms")?;
-        Ok(Self { angles, palm })
+        let landmarks = alignment::Reference::mean(&marked.iter().map(|view| view.landmarks).collect::<Vec<_>>())?;
+        Ok(Self { angles, palm, landmarks })
     }
 }
 
@@ -220,12 +225,15 @@ mod tests {
         let scaled = a.map(|point| point.map(|v| v * 3.0));
         let batch = [(&a, side, &target), (&b, side, &target), (&scaled, side, &target)];
         let readings = measure_single_pose(&batch, Some(&ratios)).unwrap();
+        assert!(readings[0].alignment_rms_mm < 1e-5 && readings[1].alignment_rms_mm > 1.0);
+        assert!(readings[2].alignment_rms_mm < 1e-3);
         assert!(readings[0].pose_rms_degrees < 1e-4 && readings[1].pose_rms_degrees > 1.0);
         assert!(readings[1].palm_degrees > 1.0);
         assert!((readings[0].proportions_log_rms.unwrap() - readings[2].proportions_log_rms.unwrap()).abs() < 1e-6);
         let same = measure_single_pose(&[(&b, side, &other)], None).unwrap()[0];
         assert!(same.pose_rms_degrees < 1e-4 && same.palm_degrees < 1e-4);
         assert!(same.proportions_log_rms.is_none());
+        assert!(same.alignment_rms_mm < 1e-5);
         let points = Tensor::from_slice(b.as_flattened()).view([1, 21, 3]);
         let (_, sideways) = pose_angles(&points, &[side]);
         let expected = hinge_loss(&sideways).double_value(&[]).sqrt().to_degrees();
@@ -240,6 +248,9 @@ pub struct SinglePoseLoss {
     pub palm: f64,
     pub sideways: f64,
     pub proportions: Option<f64>,
+    /// Mean squared Euclidean distance after fitting each prediction to its marked hand.
+    pub alignment: f64,
+
     pub total: f64,
 }
 
@@ -250,6 +261,8 @@ pub struct PoseReading {
     pub palm_degrees: f64,
     pub sideways_rms_degrees: f64,
     pub proportions_log_rms: Option<f64>,
+    /// Root mean squared 3D distance in millimeters after a proper similarity fit.
+    pub alignment_rms_mm: f64,
 }
 
 /// Measures a batch of saved 3D predictions without taking an optimizer step.
@@ -269,6 +282,8 @@ pub fn measure_single_pose(
     let angle = rms(delta.sin().atan2(&delta.cos()));
     let bend = rms(sideways);
     let ratios = proportions.map(|fit| fit.errors(&points).sqrt());
+    let references: Vec<_> = batch.iter().map(|(_, _, reference)| reference.landmarks).collect();
+    let alignment = alignment::errors(&points, &references)?.sqrt() * 1000.0;
     batch.iter().enumerate().map(|(i, (landmarks, _, reference))| {
         let palm = PalmShape::measure(landmarks).and_then(|palm| palm.deviation_degrees(&reference.palm))
             .ok_or_else(|| format!("cannot measure palm in crop {i}"))?;
@@ -278,8 +293,9 @@ pub fn measure_single_pose(
             palm_degrees: palm,
             sideways_rms_degrees: scalar(&bend).to_degrees(),
             proportions_log_rms: ratios.as_ref().map(scalar),
+            alignment_rms_mm: scalar(&alignment),
         };
-        if !reading.pose_rms_degrees.is_finite() || !reading.sideways_rms_degrees.is_finite()
+        if !reading.alignment_rms_mm.is_finite() || !reading.pose_rms_degrees.is_finite() || !reading.sideways_rms_degrees.is_finite()
             || reading.proportions_log_rms.is_some_and(|value| !value.is_finite())
         {
             return Err(format!("non-finite checkpoint measurement in crop {i}"));
@@ -289,12 +305,12 @@ pub fn measure_single_pose(
 }
 
 impl FineTuner {
-    /// Trains on the reference pose and palm shape.
+    /// Trains on similarity-aligned 3D landmark error.
     pub fn step_single_pose(&mut self, batch: &[(&TrainingCrop, &SinglePoseReference)]) -> Result<f64, String> {
         Ok(self.step_single_pose_with_losses(batch, None)?.total)
     }
 
-    /// Sideways bend is measured for comparison and excluded from the optimizer update.
+    /// Only the 21-point alignment error drives the update. The other terms describe the same pre-update predictions.
     pub fn step_single_pose_with_losses(
         &mut self, batch: &[(&TrainingCrop, &SinglePoseReference)], proportions: Option<&super::ProportionsLoss>,
     ) -> Result<SinglePoseLoss, String> {
@@ -304,22 +320,22 @@ impl FineTuner {
         let targets: Vec<_> = batch.iter().flat_map(|(_, reference)| reference.angles.0).collect();
         let palms: Vec<_> = batch.iter().map(|(_, reference)| reference.palm).collect();
         let points = self.forward(&Tensor::cat(&features, 0));
+        let references: Vec<_> = batch.iter().map(|(_, reference)| reference.landmarks).collect();
+        let loss = alignment::errors(&points, &references)?.mean(Kind::Double);
+
+        let points = points.detach();
         let targets = Tensor::from_slice(&targets).view([-1, ANGLE_COUNT as i64]);
         let (pose, sideways) = pose_angles(&points, &sides);
         let pose = angle_loss(&pose, &targets);
         let palm = palm_loss(&points, &palms)?;
         let sideways = hinge_loss(&sideways);
-        let mut loss = &pose + &palm;
-        let ratios = proportions.map(|fit| {
-            let raw = fit.errors(&points).mean(Kind::Float);
-            loss += &raw * fit.weight;
-            raw.double_value(&[])
-        });
+        let ratios = proportions.map(|fit| fit.errors(&points).mean(Kind::Float).double_value(&[]));
         Ok(SinglePoseLoss {
             pose: pose.double_value(&[]),
             palm: palm.double_value(&[]),
             sideways: sideways.double_value(&[]),
             proportions: ratios,
+            alignment: loss.double_value(&[]),
             total: self.optimize(&loss)?,
         })
     }
