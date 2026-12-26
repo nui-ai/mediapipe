@@ -1,4 +1,4 @@
-//! Fits each crop to its recording’s reference pose and penalizes sideways bend at the eight non-thumb finger hinges.
+//! Fits each crop to its recording’s reference pose and measures sideways bend at the eight non-thumb finger hinges.
 
 use super::{FineTuner, LANDMARK_COUNT, TrainingCrop};
 use crate::hand::{Handedness, PalmShape, palm_shape::KNUCKLES};
@@ -142,17 +142,20 @@ mod tests {
         assert!(gradient.abs().sum(Kind::Float).double_value(&[]) > 0.0);
     }
 
-    /// Every angle contributes equally, and opposite signed bends have identical cosines.
+    /// The three wrist angles alone receive sixfold gradients. Opposite signed bends still have identical cosines.
     #[test]
     fn cosine_loss_supervises_every_angle_in_each_crop() {
         let predictions = Tensor::full([2, 22], std::f64::consts::FRAC_PI_2, (Kind::Float, tch::Device::Cpu)).set_requires_grad(true);
         let targets = Tensor::zeros_like(&predictions);
         let _ = targets.get(1).fill_(-std::f64::consts::FRAC_PI_2);
         let loss = angle_loss(&predictions, &targets);
-        assert!((loss.double_value(&[]) - 0.5).abs() < 1e-6);
+        assert!((loss.double_value(&[]) - (19.0 + 3.0 * 6.0) / 44.0).abs() < 1e-6);
         loss.backward();
         let gradient = predictions.grad();
-        assert!((gradient.get(0) - 1.0 / 22.0).abs().max().double_value(&[]) < 1e-6);
+        for index in 0..22 {
+            let weight = if (18..21).contains(&index) { 6.0 } else { 1.0 };
+            assert!((gradient.double_value(&[0, index]) - weight / 22.0).abs() < 1e-6, "angle {index}");
+        }
         assert_eq!(gradient.get(1).abs().max().double_value(&[]), 0.0);
     }
 
@@ -322,9 +325,13 @@ impl FineTuner {
     }
 }
 
-/// Averages the squared cosine difference over every angle and crop in the batch.
+/// Keeps the 22-angle denominator so emphasizing the three wrist rays leaves every other coefficient intact.
 fn angle_loss(predictions: &Tensor, targets: &Tensor) -> Tensor {
-    (predictions.cos() - targets.cos()).square().mean(Kind::Float)
+    // pose_angles orders flexions, spreads, thumb bends, adjacent wrist rays, then the thumb-base angle.
+    let mut weights = [1.0_f32; ANGLE_COUNT];
+    weights[18..21].fill(6.0);
+    let errors = (predictions.cos() - targets.cos()).square();
+    (errors * Tensor::from_slice(&weights)).mean(Kind::Float)
 }
 
 /// Averages the squared sideways angles in radians over the four PIPs and four DIPs per crop.
