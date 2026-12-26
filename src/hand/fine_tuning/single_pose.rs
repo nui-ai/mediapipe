@@ -286,12 +286,12 @@ pub fn measure_single_pose(
 }
 
 impl FineTuner {
-    /// Trains on the three unit-weight families without personalized proportions.
+    /// Trains on sideways bend alone for this experiment.
     pub fn step_single_pose(&mut self, batch: &[(&TrainingCrop, &SinglePoseReference)]) -> Result<f64, String> {
         Ok(self.step_single_pose_with_losses(batch, None)?.total)
     }
 
-    /// Reports the same unweighted terms used in the graph, with optional scale-independent supervision on every crop.
+    /// Keeps all raw measurements available for comparison while only sideways bend drives the update.
     pub fn step_single_pose_with_losses(
         &mut self, batch: &[(&TrainingCrop, &SinglePoseReference)], proportions: Option<&super::ProportionsLoss>,
     ) -> Result<SinglePoseLoss, String> {
@@ -306,10 +306,8 @@ impl FineTuner {
         let pose = angle_loss(&pose, &targets);
         let palm = palm_loss(&points, &palms)?;
         let sideways = hinge_loss(&sideways);
-        let mut loss = &pose + &palm + &sideways;
         let ratios = proportions.map(|fit| {
             let raw = fit.errors(&points).mean(Kind::Float);
-            loss += &raw * fit.weight;
             raw.double_value(&[])
         });
         Ok(SinglePoseLoss {
@@ -317,7 +315,7 @@ impl FineTuner {
             palm: palm.double_value(&[]),
             sideways: sideways.double_value(&[]),
             proportions: ratios,
-            total: self.optimize(&loss)?,
+            total: self.optimize(&sideways)?,
         })
     }
 }
