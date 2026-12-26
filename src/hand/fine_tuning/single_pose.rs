@@ -1,4 +1,4 @@
-//! Differentiable hand-relative angles for training many recordings of individually fixed poses.
+//! Fits each crop to its recording’s reference pose and penalizes sideways bend at the eight non-thumb finger hinges.
 
 use super::{FineTuner, LANDMARK_COUNT, TrainingCrop};
 use crate::hand::{Handedness, PalmShape, palm_shape::KNUCKLES};
@@ -39,7 +39,8 @@ impl SinglePoseAngles {
     /// Measures one prediction using the model's camera-relative hand label.
     pub fn measure(landmarks: &[[f32; 3]; LANDMARK_COUNT], side: Handedness) -> Result<Self, String> {
         let points = Tensor::from_slice(landmarks.as_flattened()).view([1, LANDMARK_COUNT as i64, 3]);
-        let values = angles(&points, &[side]).view([-1]);
+        let (values, _) = pose_angles(&points, &[side]);
+        let values = values.view([-1]);
         let mut result = [0.0; ANGLE_COUNT];
         values.copy_data(&mut result, ANGLE_COUNT);
         if !result.iter().all(|angle: &f32| angle.is_finite()) {
@@ -130,7 +131,7 @@ mod tests {
             assert!((angle - (left + right) * 0.5).abs() < 1e-5);
         }
         let points = Tensor::from_slice([a, b].as_flattened().as_flattened()).view([2, 21, 3]).set_requires_grad(true);
-        let measured = angles(&points, &[Handedness::Left; 2]);
+        let (measured, _) = pose_angles(&points, &[Handedness::Left; 2]);
         let target = Tensor::from_slice(&targets.map(|pose| pose.0).as_flattened()).view([2, 22]);
         assert!(angle_loss(&measured, &target).double_value(&[]) < 1e-10);
         let swapped = angle_loss(&measured, &target.flip([0]));
@@ -155,6 +156,40 @@ mod tests {
         assert_eq!(gradient.get(1).abs().max().double_value(&[]), 0.0);
     }
 
+    /// A straight finger may fan at its MCP. Only the PIP and DIP departures from the
+    /// transported plane incur error, even with opposing signs in different crops.
+    #[test]
+    fn hinge_loss_leaves_knuckle_fanning_and_thumb_free() {
+        let mut straight = hand();
+        for base in [5, 9, 13, 17] {
+            for offset in 1..=3 {
+                straight[base + offset] = [straight[base][0], 4.0 + offset as f32, 0.0];
+            }
+        }
+        let mut pip = straight;
+        pip[7] = [straight[6][0] + 0.5, 5.0 + 0.75_f32.sqrt(), 0.0];
+        pip[8] = [pip[7][0] + 0.5, pip[7][1] + 0.75_f32.sqrt(), 0.0];
+        let mut dip = straight;
+        dip[20] = [straight[19][0] - 0.5, 6.0 + 0.75_f32.sqrt(), 0.0];
+        let points = Tensor::from_slice([straight, pip, dip].as_flattened().as_flattened()).view([3, 21, 3]).set_requires_grad(true);
+        let (_, sideways) = pose_angles(&points, &[Handedness::Right; 3]);
+        assert_eq!(sideways.size(), [3, 8]);
+        let angle = std::f64::consts::FRAC_PI_6;
+        let expected = Tensor::zeros_like(&sideways);
+        let _ = expected.get(1).get(0).fill_(angle);
+        let _ = expected.get(2).get(7).fill_(-angle);
+        assert!((&sideways - expected).abs().max().double_value(&[]) < 1e-6);
+        let loss = hinge_loss(&sideways);
+        assert!((loss.double_value(&[]) - 2.0 * angle.powi(2) / 24.0).abs() < 1e-6);
+        loss.backward();
+        let gradient = points.grad();
+        assert_eq!(gradient.isfinite().all().int64_value(&[]), 1);
+        assert!(gradient.get(0).abs().max().double_value(&[]) < 1e-6);
+        assert_eq!(gradient.narrow(1, 1, 4).abs().max().double_value(&[]), 0.0);
+        assert!(gradient.get(1).get(7).get(0).double_value(&[]) > 0.0);
+        assert!(gradient.get(2).get(20).get(0).double_value(&[]) < 0.0);
+    }
+
     /// Signed palmward flexion survives a mirror and an exchange of hand labels.
     #[test]
     fn flexion_is_signed_and_pose_is_view_independent() {
@@ -170,7 +205,8 @@ mod tests {
 }
 
 impl FineTuner {
-    /// Adds squared palm-shape deviation in radians to the mean cosine loss over 22 angles.
+    /// Adds the mean squared sideways bend at the eight PIPs and DIPs to the pose and palm losses.
+    /// Each family has unit weight. The sideways angles use radians and have a fixed zero target.
     pub fn step_single_pose(&mut self, batch: &[(&TrainingCrop, &SinglePoseReference)]) -> Result<f64, String> {
         if batch.is_empty() { return Err("a single pose batch requires at least one crop".to_owned()); }
         let features: Vec<_> = batch.iter().map(|(crop, _)| &crop.features).collect();
@@ -179,7 +215,8 @@ impl FineTuner {
         let palms: Vec<_> = batch.iter().map(|(_, reference)| reference.palm).collect();
         let points = self.forward(&Tensor::cat(&features, 0));
         let targets = Tensor::from_slice(&targets).view([-1, ANGLE_COUNT as i64]);
-        let loss = angle_loss(&angles(&points, &sides), &targets) + palm_loss(&points, &palms)?;
+        let (pose, sideways) = pose_angles(&points, &sides);
+        let loss = angle_loss(&pose, &targets) + palm_loss(&points, &palms)? + hinge_loss(&sideways);
         self.optimize(&loss)
     }
 }
@@ -187,6 +224,12 @@ impl FineTuner {
 /// Averages the squared cosine difference over every angle and crop in the batch.
 fn angle_loss(predictions: &Tensor, targets: &Tensor) -> Tensor {
     (predictions.cos() - targets.cos()).square().mean(Kind::Float)
+}
+
+/// Averages the squared sideways angles in radians over the four PIPs and four DIPs per crop.
+/// The target is zero for both directions, independent of any bend in the marked prediction.
+fn hinge_loss(sideways: &Tensor) -> Tensor {
+    sideways.square().mean(Kind::Float)
 }
 
 /// Fits one rotation per crop, then differentiates the residual and the common scale.
@@ -222,26 +265,27 @@ fn unsigned_angle(a: &Tensor, b: &Tensor) -> Tensor {
     a.cross(b, -1).norm_scalaropt_dim(2.0, [-1], false).atan2(&dot(a, b))
 }
 
-/// Measures the 22 angles on a batch of MediaPipe hands in landmark order.
-fn angles(points: &Tensor, sides: &[Handedness]) -> Tensor {
+/// Returns the 22 recording-relative angles and eight zero-target hinge angles per crop.
+/// Only the first group is averaged on marked frames or compared with recording targets.
+fn pose_angles(points: &Tensor, sides: &[Handedness]) -> (Tensor, Tensor) {
     let wrist = points.narrow(1, 0, 1);
     let fingers = points.narrow(1, 5, 16).view([-1, 4, 4, 3]);
     let [mcp, pip, dip, tip] = [0, 1, 2, 3].map(|i| fingers.select(2, i));
     let rays = &mcp - &wrist;
     let proximal = &pip - &mcp;
-    let flexion = finger_flexion(&rays, &proximal, &(&dip - &pip), &(tip - dip), sides);
+    let (flexion, sideways) = finger_bends(&rays, &proximal, &(&dip - &pip), &(tip - dip), sides);
     let spread = adjacent_spread(&rays, &proximal);
     let thumb = points.narrow(1, 1, 4) - points.narrow(1, 0, 4);
     let thumb_bends = unsigned_angle(&thumb.narrow(1, 0, 3), &thumb.narrow(1, 1, 3));
     let knuckles = unsigned_angle(&rays.narrow(1, 0, 3), &rays.narrow(1, 1, 3));
     let cmc = points.narrow(1, 1, 1);
     let thumb_base = unsigned_angle(&(wrist - &cmc), &(mcp.narrow(1, 0, 1) - cmc));
-    Tensor::cat(&[flexion, spread, thumb_bends, knuckles, thumb_base], 1)
+    (Tensor::cat(&[flexion, spread, thumb_bends, knuckles, thumb_base], 1), sideways)
 }
 
-/// Measures flexion after projecting each outgoing bone onto the local bend plane.
+/// Shares each transported flexion plane between the flexion and sideways measurements.
 /// The minimal rotation carrying one bone onto the next transports the bend direction without roll.
-fn finger_flexion(rays: &Tensor, proximal: &Tensor, middle: &Tensor, distal: &Tensor, sides: &[Handedness]) -> Tensor {
+fn finger_bends(rays: &Tensor, proximal: &Tensor, middle: &Tensor, distal: &Tensor, sides: &[Handedness]) -> (Tensor, Tensor) {
     // Core reverses camera labels to infer the physical hand. The normal points into the palm.
     let signs: Vec<f32> = sides.iter().map(|side| match side {
         Handedness::Left => -1.0,
@@ -252,17 +296,25 @@ fn finger_flexion(rays: &Tensor, proximal: &Tensor, middle: &Tensor, distal: &Te
     let mut forward = unit(rays);
     let mut flexion = unit(&forward.cross(&palmar.unsqueeze(1).expand_as(&forward), -1)).cross(&forward, -1);
     let mut bends = Vec::with_capacity(3);
+    let mut sideways = Vec::with_capacity(2);
     for (index, bone) in [proximal, middle, distal].into_iter().enumerate() {
         let outgoing = unit(bone);
         let along = dot(&forward, &outgoing);
         let bend = dot(&flexion, &outgoing);
         bends.push(bend.atan2(&along));
+        // The proximal segment orients the PIP frame even when the finger fans out at the MCP.
+        if index > 0 {
+            let lateral = dot(&forward.cross(&flexion, -1), &outgoing);
+            let in_plane = Tensor::stack(&[&along, &bend], -1).norm_scalaropt_dim(2.0, [-1], false);
+            sideways.push(lateral.atan2(&in_plane));
+        }
         if index == 2 { break; }
         // Parallel transport on the unit sphere is equivalent to rotating about forward × outgoing.
         flexion = &flexion - (&forward + &outgoing) * (bend / (along + 1.0)).unsqueeze(-1);
         forward = outgoing;
     }
-    Tensor::stack(&bends, 2).flatten(1, 2)
+    // Finger-major order from index to pinky, PIP before DIP within each pair.
+    (Tensor::stack(&bends, 2).flatten(1, 2), Tensor::stack(&sideways, 2).flatten(1, 2))
 }
 
 /// Measures each adjacent pair in its own wrist–knuckles plane, including near-normal projections.
