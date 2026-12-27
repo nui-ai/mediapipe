@@ -4,6 +4,7 @@ mod alignment;
 mod angles;
 mod gradnorm;
 mod model_file;
+mod orientation;
 mod proportions;
 mod palm_shape;
 mod single_pose;
@@ -22,7 +23,8 @@ use crate::{
 };
 
 pub use self::angles::{AngleStatistics, ReferencePose, SegmentAngle};
-pub use self::single_pose::{SinglePoseAngles, SinglePoseReference, SinglePoseLoss, PoseReading, measure_single_pose};
+pub use self::orientation::{OrientationTarget, ORIENTATION_WEIGHT};
+pub use self::single_pose::{SinglePoseExample, SinglePoseAngles, SinglePoseReference, SinglePoseLoss, PoseReading, measure_single_pose};
 use self::gradnorm::ReferenceBalance;
 use self::widened_depthwise::ExtraDepthwise;
 pub use self::gradnorm::{ReferenceLossEpoch, ReferencePoseLoss};
@@ -441,6 +443,36 @@ fn crop_features(prefix: &mut Model, crop: &[f32]) -> Result<Tensor, String> {
 mod tests {
     use super::*;
     use tch::Reduction;
+
+    /// The optimizer must see a frame-specific rotation even if the shape term can fit it exactly.
+    #[cfg(feature = "bundled-runtime")]
+    #[test]
+    fn a_reviewed_orientation_changes_the_actual_training_step() {
+        let runtime = Runtime::linked();
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut trainer = FineTuner::new(&runtime, assets, 0.0001).unwrap();
+        let pixels: Vec<_> = (0..224 * 224 * 3).map(|i| ((i * 37 + i / 79) % 256) as u8).collect();
+        let image = RgbImage::new(&pixels, 224, 224, 224 * 3).unwrap();
+        let rect = HandRect { center: [0.5, 0.5], size: [1.0, 1.0], rotation_radians: 0.0 };
+        let crop = trainer.crop_preparer().unwrap().prepare(&image, rect).unwrap();
+        let predicted = trainer.forward(&crop.features).detach().view([-1]);
+        let mut points = [[0.0_f32; 3]; LANDMARK_COUNT];
+        predicted.copy_data(points.as_flattened_mut(), LANDMARK_COUNT * 3);
+        let reference = SinglePoseReference::measure(&points, crop.original_prediction().handedness).unwrap();
+        let rotated = points.map(|[x, y, z]| [-y, x, z]);
+        let target = OrientationTarget::from_recording(&rotated, 0.0).unwrap();
+        let batch = [
+            SinglePoseExample { crop: &crop, reference: &reference, orientation: Some(&target) },
+            SinglePoseExample { crop: &crop, reference: &reference, orientation: None },
+        ];
+        let readings = trainer.step_reviewed_single_pose(&batch, None).unwrap();
+        assert!(readings.alignment < 1e-12);
+        assert!(readings.orientation > 0.0);
+        assert_eq!(readings.total, readings.alignment + ORIENTATION_WEIGHT * readings.orientation);
+        let updated = trainer.forward(&crop.features);
+        assert!(updated.isfinite().all().int64_value(&[]) == 1);
+        assert!((updated.view([-1]) - predicted).abs().max().double_value(&[]) > 1e-7);
+    }
 
     /// Checks that each single-layer architecture updates only its selected layer in the exported model.
     #[cfg(feature = "bundled-runtime")]

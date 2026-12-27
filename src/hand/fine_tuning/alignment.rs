@@ -22,6 +22,11 @@ fn center(mut points: Points) -> Result<Points, String> {
 pub(super) struct Reference(Points);
 
 impl Reference {
+    /// A fixed length scale for converting an angular displacement into a metric penalty.
+    pub(super) fn mean_squared_radius(&self) -> f64 {
+        self.0.norm_squared() / LANDMARK_COUNT as f64
+    }
+
     /// Rejects invalid marked points before an optimizer step can use them.
     pub(super) fn new(points: &[[f32; 3]; LANDMARK_COUNT]) -> Result<Self, String> {
         let points = Points::from_fn(|axis, i| f64::from(points[i][axis]));

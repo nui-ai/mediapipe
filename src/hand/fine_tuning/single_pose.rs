@@ -1,6 +1,6 @@
-//! Fits the complete 3D prediction to each recording's marked hand and reports the other pose terms separately.
+//! Fits hand shape on every crop and preserves the saved palm axes on individually reviewed views.
 
-use super::alignment;
+use super::{alignment, orientation, OrientationTarget, ORIENTATION_WEIGHT};
 
 use super::{FineTuner, LANDMARK_COUNT, TrainingCrop};
 use crate::hand::{Handedness, PalmShape, palm_shape::KNUCKLES};
@@ -241,6 +241,14 @@ mod tests {
     }
 }
 
+/// A frame shares its recording's shape target but can have its own reviewed orientation.
+#[derive(Clone, Copy)]
+pub struct SinglePoseExample<'a> {
+    pub crop: &'a TrainingCrop,
+    pub reference: &'a SinglePoseReference,
+    pub orientation: Option<&'a OrientationTarget>,
+}
+
 /// Unweighted component means and the scalar sent to AdamW, before one optimizer step.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SinglePoseLoss {
@@ -250,7 +258,8 @@ pub struct SinglePoseLoss {
     pub proportions: Option<f64>,
     /// Mean squared Euclidean distance after fitting each prediction to its marked hand.
     pub alignment: f64,
-
+    /// Mean of reference radius squared times the three-axis angular MSE, with zero for unmarked crops.
+    pub orientation: f64,
     pub total: f64,
 }
 
@@ -310,18 +319,31 @@ impl FineTuner {
         Ok(self.step_single_pose_with_losses(batch, None)?.total)
     }
 
-    /// Only the 21-point alignment error drives the update. The other terms describe the same pre-update predictions.
+    /// Reports the unweighted readings for callers with recording-level supervision alone.
     pub fn step_single_pose_with_losses(
         &mut self, batch: &[(&TrainingCrop, &SinglePoseReference)], proportions: Option<&super::ProportionsLoss>,
     ) -> Result<SinglePoseLoss, String> {
+        let examples: Vec<_> = batch.iter().map(|&(crop, reference)| SinglePoseExample { crop, reference, orientation: None }).collect();
+        self.step_reviewed_single_pose(&examples, proportions)
+    }
+
+    /// Applies the orientation term before similarity fitting can remove rotation. Both terms use the whole batch as denominator.
+    pub fn step_reviewed_single_pose(
+        &mut self, batch: &[SinglePoseExample<'_>], proportions: Option<&super::ProportionsLoss>,
+    ) -> Result<SinglePoseLoss, String> {
         if batch.is_empty() { return Err("a single pose batch requires at least one crop".to_owned()); }
-        let features: Vec<_> = batch.iter().map(|(crop, _)| &crop.features).collect();
-        let sides: Vec<_> = batch.iter().map(|(crop, _)| crop.original_prediction().handedness).collect();
-        let targets: Vec<_> = batch.iter().flat_map(|(_, reference)| reference.angles.0).collect();
-        let palms: Vec<_> = batch.iter().map(|(_, reference)| reference.palm).collect();
+        let features: Vec<_> = batch.iter().map(|item| &item.crop.features).collect();
+        let sides: Vec<_> = batch.iter().map(|item| item.crop.original_prediction().handedness).collect();
+        let targets: Vec<_> = batch.iter().flat_map(|item| item.reference.angles.0).collect();
+        let palms: Vec<_> = batch.iter().map(|item| item.reference.palm).collect();
         let points = self.forward(&Tensor::cat(&features, 0));
-        let references: Vec<_> = batch.iter().map(|(_, reference)| reference.landmarks).collect();
-        let loss = alignment::errors(&points, &references)?.mean(Kind::Double);
+        let references: Vec<_> = batch.iter().map(|item| item.reference.landmarks).collect();
+        let alignment = alignment::errors(&points, &references)?.mean(Kind::Double);
+        let marked = batch.iter().enumerate().filter_map(|(index, item)| {
+            item.orientation.map(|target| (index, target, references[index].mean_squared_radius()))
+        });
+        let orientation = orientation::loss(&points, marked)?;
+        let loss = &alignment + &orientation * ORIENTATION_WEIGHT;
 
         let points = points.detach();
         let targets = Tensor::from_slice(&targets).view([-1, ANGLE_COUNT as i64]);
@@ -335,7 +357,8 @@ impl FineTuner {
             palm: palm.double_value(&[]),
             sideways: sideways.double_value(&[]),
             proportions: ratios,
-            alignment: loss.double_value(&[]),
+            alignment: alignment.double_value(&[]),
+            orientation: orientation.double_value(&[]),
             total: self.optimize(&loss)?,
         })
     }
