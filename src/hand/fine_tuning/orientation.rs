@@ -51,8 +51,19 @@ fn axes(points: &Tensor) -> Result<Tensor, String> {
     Ok(frame)
 }
 
-/// For two unit vectors the lengths of their difference and sum are twice the sine and cosine of half the angle.
-/// atan2 avoids the singular derivative of acos at agreement. Only marked rows enter the palm calculation.
+/// Shortest whole-palm angle in [0, pi] for each marked prediction, in radians.
+/// The axes are rows. For their relative rotation, the skew part has Frobenius norm
+/// 2 sqrt(2) sin(theta), and the trace is 1 + 2 cos(theta). atan2 avoids acos at agreement.
+/// At exactly pi the two shortest paths tie and the norm gives a zero gradient.
+fn geodesic_angle(predicted: &Tensor, expected: &Tensor) -> Tensor {
+    let relative = predicted.bmm(&expected.transpose(1, 2));
+    let skew = &relative - relative.transpose(1, 2);
+    let sine = skew.norm_scalaropt_dim(2.0, [1, 2], false) / (2.0 * std::f64::consts::SQRT_2);
+    let trace = relative.diagonal(0, 1, 2).sum_dim_intlist(&[1_i64][..], false, Kind::Double);
+    sine.atan2(&((trace - 1.0) * 0.5))
+}
+
+/// Only marked crops enter the palm calculation. Each contributes its squared geodesic angle times the reference radius squared.
 /// Dividing by all crops gives a mark the same coefficient regardless of its neighbors in the shuffled batch.
 pub(super) fn loss<'a>(
     predictions: &Tensor, marked: impl Iterator<Item = (usize, &'a OrientationTarget, f64)>,
@@ -69,11 +80,8 @@ pub(super) fn loss<'a>(
     let points = predictions.index_select(0, &Tensor::from_slice(&rows)).to_kind(Kind::Double);
     let predicted = axes(&points)?;
     let expected = Tensor::from_slice(targets.as_flattened().as_flattened()).view([-1, 3, 3]);
-    let difference = (&predicted - &expected).norm_scalaropt_dim(2.0, [-1], false);
-    let sum = (&predicted + &expected).norm_scalaropt_dim(2.0, [-1], false);
-    let angles = difference.atan2(&sum) * 2.0;
-    let mean_square = angles.square().mean_dim(&[1_i64][..], false, Kind::Double);
-    Ok((mean_square * Tensor::from_slice(&squared_radii)).sum(Kind::Double) / predictions.size()[0] as f64)
+    let squared_angles = geodesic_angle(&predicted, &expected).square();
+    Ok((squared_angles * Tensor::from_slice(&squared_radii)).sum(Kind::Double) / predictions.size()[0] as f64)
 }
 
 #[cfg(test)]
@@ -102,7 +110,7 @@ mod tests {
         assert!(points.grad().abs().max().double_value(&[]) < 1e-6);
     }
 
-    /// Every quarter turn leaves one axis fixed and moves the other two by pi/2. Unmarked crops contribute no gradient.
+    /// A quarter turn costs the full squared angle about any axis. Unmarked crops contribute no gradient.
     #[test]
     fn equal_axis_costs_and_independent_frame_targets() {
         let original = palm();
@@ -117,7 +125,7 @@ mod tests {
             let batch = [original, turned, turned];
             let points = Tensor::from_slice(batch.as_flattened().as_flattened()).view([-1, 21, 3]).set_requires_grad(true);
             let error = loss(&points, [(1, &target, 4.0), (2, &matching, 1.0)].into_iter()).unwrap();
-            let expected = 4.0 * 2.0 * std::f64::consts::FRAC_PI_2.powi(2) / 3.0 / 3.0;
+            let expected = 4.0 * std::f64::consts::FRAC_PI_2.powi(2) / 3.0;
             assert!((error.double_value(&[]) - expected).abs() < 1e-10);
             error.backward();
             let gradient = points.grad();
@@ -129,6 +137,47 @@ mod tests {
             let updated = points.detach() - gradient * 0.01;
             assert!(loss(&updated, [(1, &target, 4.0)].into_iter()).unwrap().double_value(&[]) < expected);
         }
+    }
+
+    /// Cycling the three coordinates is a 120-degree turn about a body diagonal.
+    /// Each individual axis moves only 90 degrees, which would understate this error.
+    #[test]
+    fn measures_the_whole_turn_about_a_diagonal() {
+        let original = palm();
+        let target = OrientationTarget::from_recording(&original, 0.0).unwrap();
+        let rotated = original.map(|[x, y, z]| [z, x, y]);
+        let points = Tensor::from_slice(rotated.as_flattened()).view([1, 21, 3]);
+        let value = loss(&points, [(0, &target, 1.0)].into_iter()).unwrap();
+        let radians = 2.0 * std::f64::consts::PI / 3.0;
+        assert!((value.double_value(&[]) - radians.powi(2)).abs() < 1e-12);
+    }
+
+    /// Differentiating the actual landmark loss along a roll gives twice the signed shortest angle.
+    /// Exactly at a half turn the value is defined, but neither correction direction is preferred.
+    #[test]
+    fn roll_gradient_uses_the_shorter_path_on_both_sides_of_a_half_turn() {
+        use std::f64::consts::PI;
+        let target = OrientationTarget::from_recording(&palm(), 0.0).unwrap();
+        let original = Tensor::from_slice(palm().as_flattened()).view([1, 21, 3]).to_kind(Kind::Double);
+        for angle in [0.0, 1e-8, -1e-8, 0.5, PI - 1e-7, PI + 1e-7] {
+            let roll = Tensor::from(angle).set_requires_grad(true);
+            let (sin, cos) = (roll.sin(), roll.cos());
+            let x = original.select(2, 0);
+            let y = original.select(2, 1);
+            let rotated = Tensor::stack(&[&x * &cos - &y * &sin, &x * &sin + &y * &cos, original.select(2, 2)], 2);
+            let value = loss(&rotated, [(0, &target, 1.0)].into_iter()).unwrap();
+            let shortest = if angle > PI { angle - 2.0 * PI } else { angle };
+            assert!((value.double_value(&[]) - shortest.powi(2)).abs() < 1e-12);
+            value.backward();
+            assert!((roll.grad().double_value(&[]) - 2.0 * shortest).abs() < 1e-10);
+        }
+
+        let opposite = palm().map(|[x, y, z]| [-x, -y, z]);
+        let points = Tensor::from_slice(opposite.as_flattened()).view([1, 21, 3]).set_requires_grad(true);
+        let value = loss(&points, [(0, &target, 1.0)].into_iter()).unwrap();
+        assert!((value.double_value(&[]) - PI.powi(2)).abs() < 1e-12);
+        value.backward();
+        assert_eq!(points.grad().isfinite().all().int64_value(&[]), 1);
     }
 
     /// Marks require a plane. An unmarked batch makes no orientation demand, even on collapsed inputs.

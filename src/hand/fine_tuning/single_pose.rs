@@ -258,7 +258,7 @@ pub struct SinglePoseLoss {
     pub proportions: Option<f64>,
     /// Mean squared Euclidean distance after fitting each prediction to its marked hand.
     pub alignment: f64,
-    /// Mean of reference radius squared times the three-axis angular MSE, with zero for unmarked crops.
+    /// Batch mean of squared palm rotation in radians times reference radius squared, with zero for unmarked crops.
     pub orientation: f64,
     pub total: f64,
 }
