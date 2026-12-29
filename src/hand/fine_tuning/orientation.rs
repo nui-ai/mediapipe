@@ -4,8 +4,8 @@ use super::LANDMARK_COUNT;
 use nalgebra::Vector3;
 use tch::{Kind, Tensor};
 
-/// The angular error already uses the marked hand's squared radius to match the alignment term's units.
-pub const ORIENTATION_WEIGHT: f64 = 1.0;
+/// Multiplier for the radius-scaled orientation loss relative to unit-weight landmark alignment.
+pub const ORIENTATION_WEIGHT: f64 = 10.0;
 
 /// Three orthonormal directions in the metric head's crop coordinates.
 #[derive(Clone, Copy, Debug)]
