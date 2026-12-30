@@ -22,6 +22,7 @@ use crate::{
     tflite::{Model, Runtime},
 };
 
+pub use self::alignment::Reference as AlignmentTarget;
 pub use self::angles::{AngleStatistics, ReferencePose, SegmentAngle};
 pub use self::orientation::{OrientationTarget, ORIENTATION_WEIGHT};
 pub use self::single_pose::{SinglePoseExample, SinglePoseAngles, SinglePoseReference, SinglePoseLoss, PoseReading, measure_single_pose};
@@ -36,6 +37,28 @@ const CHANNELS: i64 = 1152;
 const SIDE: i64 = 7;
 const COORDINATES: i64 = 3 * LANDMARK_COUNT as i64;
 const XYZ_SCALE_METERS: f64 = 0.1;
+
+/// The optimizer receives the full mean. Plot readings split that same mean by frame selection.
+struct BatchLoss {
+    total: Tensor,
+    ordinary: f64,
+    selected: Option<f64>,
+}
+
+impl BatchLoss {
+    /// Divide both groups by the full crop count, even if only a subset has an error measurement.
+    /// Summing each group directly keeps a small contribution accurate when the other dominates.
+    fn from_errors(errors: Tensor, crops: i64, selected: &[bool]) -> Self {
+        let total = errors.sum(Kind::Double) / crops as f64;
+        if !selected.contains(&true) {
+            return Self { ordinary: total.double_value(&[]), total, selected: None };
+        }
+        let mask = Tensor::from_slice(selected);
+        let errors = errors.detach();
+        let contribution = |rows: &Tensor| errors.masked_select(rows).sum(Kind::Double).double_value(&[]) / crops as f64;
+        Self { total, ordinary: contribution(&mask.logical_not()), selected: Some(contribution(&mask)) }
+    }
+}
 
 /// Holds a crop's fixed features and the original hand prediction used to prepare it.
 pub struct TrainingCrop {
@@ -444,6 +467,15 @@ mod tests {
     use super::*;
     use tch::Reduction;
 
+    /// The same crop and frozen features let both optimizers start with identical predictions.
+    #[cfg(feature = "bundled-runtime")]
+    fn training_crop(trainer: &FineTuner) -> TrainingCrop {
+        let pixels: Vec<_> = (0..224 * 224 * 3).map(|i| ((i * 37 + i / 79) % 256) as u8).collect();
+        let image = RgbImage::new(&pixels, 224, 224, 224 * 3).unwrap();
+        let rect = HandRect { center: [0.5, 0.5], size: [1.0, 1.0], rotation_radians: 0.0 };
+        trainer.crop_preparer().unwrap().prepare(&image, rect).unwrap()
+    }
+
     /// The optimizer must see a frame-specific rotation even if the shape term can fit it exactly.
     #[cfg(feature = "bundled-runtime")]
     #[test]
@@ -451,10 +483,7 @@ mod tests {
         let runtime = Runtime::linked();
         let assets = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut trainer = FineTuner::new(&runtime, assets, 0.0001).unwrap();
-        let pixels: Vec<_> = (0..224 * 224 * 3).map(|i| ((i * 37 + i / 79) % 256) as u8).collect();
-        let image = RgbImage::new(&pixels, 224, 224, 224 * 3).unwrap();
-        let rect = HandRect { center: [0.5, 0.5], size: [1.0, 1.0], rotation_radians: 0.0 };
-        let crop = trainer.crop_preparer().unwrap().prepare(&image, rect).unwrap();
+        let crop = training_crop(&trainer);
         let predicted = trainer.forward(&crop.features).detach().view([-1]);
         let mut points = [[0.0_f32; 3]; LANDMARK_COUNT];
         predicted.copy_data(points.as_flattened_mut(), LANDMARK_COUNT * 3);
@@ -462,8 +491,8 @@ mod tests {
         let rotated = points.map(|[x, y, z]| [-y, x, z]);
         let target = OrientationTarget::from_recording(&rotated, 0.0).unwrap();
         let batch = [
-            SinglePoseExample { crop: &crop, reference: &reference, orientation: Some(&target) },
-            SinglePoseExample { crop: &crop, reference: &reference, orientation: None },
+            SinglePoseExample { crop: &crop, reference: &reference, baseline_alignment: None, orientation: Some(&target) },
+            SinglePoseExample { crop: &crop, reference: &reference, baseline_alignment: None, orientation: None },
         ];
         let readings = trainer.step_reviewed_single_pose(&batch, None).unwrap();
         assert!(readings.alignment < 1e-12);
@@ -472,6 +501,39 @@ mod tests {
         let updated = trainer.forward(&crop.features);
         assert!(updated.isfinite().all().int64_value(&[]) == 1);
         assert!((updated.view([-1]) - predicted).abs().max().double_value(&[]) > 1e-7);
+    }
+
+    /// A saved hand replaces the shape target only on its own row. Even a different baseline
+    /// size must leave the orientation coefficient tied to the marked recording reference.
+    #[cfg(feature = "bundled-runtime")]
+    #[test]
+    fn baseline_alignment_replaces_one_target_in_a_mixed_batch() {
+        let runtime = Runtime::linked();
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut trainer = FineTuner::new(&runtime, assets, 0.0001).unwrap();
+        let crop = training_crop(&trainer);
+        let mut hand = [[0.0_f32; 3]; LANDMARK_COUNT];
+        trainer.forward(&crop.features).detach().copy_data(hand.as_flattened_mut(), LANDMARK_COUNT * 3);
+        let mut marked = hand;
+        marked[8][2] += 0.01;
+        let reference = SinglePoseReference::measure(&marked, crop.original_prediction().handedness).unwrap();
+        let mut saved = hand.map(|[x, y, z]| [-2.0 * y, 2.0 * x, 2.0 * z]);
+        saved[8][2] += 0.02;
+        let baseline = AlignmentTarget::new(&saved).unwrap();
+        let target = OrientationTarget::from_recording(&saved, 0.0).unwrap();
+
+        let ordinary = SinglePoseExample { crop: &crop, reference: &reference, baseline_alignment: None, orientation: Some(&target) };
+        let selected = SinglePoseExample { baseline_alignment: Some(&baseline), ..ordinary };
+        let mut control = FineTuner::new(&runtime, assets, 0.0001).unwrap();
+        let original = control.step_reviewed_single_pose(&[ordinary, ordinary], None).unwrap();
+        let mixed = trainer.step_reviewed_single_pose(&[ordinary, selected], None).unwrap();
+        assert_eq!(original.baseline_alignment, None);
+        assert!(original.alignment > 1e-8);
+        assert!((mixed.alignment - original.alignment / 2.0).abs() < 1e-12);
+        assert!(mixed.baseline_alignment.unwrap() > 1e-8);
+        assert_eq!(mixed.orientation, original.orientation);
+        let expected = mixed.alignment + mixed.baseline_alignment.unwrap() + ORIENTATION_WEIGHT * mixed.orientation;
+        assert!((mixed.total - expected).abs() < 1e-12);
     }
 
     /// Checks that each single-layer architecture updates only its selected layer in the exported model.

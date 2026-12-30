@@ -1,6 +1,6 @@
 //! Fits hand shape on every crop and preserves the saved palm axes on individually reviewed views.
 
-use super::{alignment, orientation, OrientationTarget, ORIENTATION_WEIGHT};
+use super::{alignment, orientation, BatchLoss, OrientationTarget, ORIENTATION_WEIGHT};
 
 use super::{FineTuner, LANDMARK_COUNT, TrainingCrop};
 use crate::hand::{Handedness, PalmShape, palm_shape::KNUCKLES};
@@ -241,11 +241,13 @@ mod tests {
     }
 }
 
-/// A frame shares its recording's shape target but can have its own reviewed orientation.
+/// One crop and its supervision. A baseline target replaces the recording's landmarks for alignment alone.
 #[derive(Clone, Copy)]
 pub struct SinglePoseExample<'a> {
     pub crop: &'a TrainingCrop,
     pub reference: &'a SinglePoseReference,
+    /// The crop's saved pre-training hand, when selected for baseline alignment.
+    pub baseline_alignment: Option<&'a super::AlignmentTarget>,
     pub orientation: Option<&'a OrientationTarget>,
 }
 
@@ -256,10 +258,14 @@ pub struct SinglePoseLoss {
     pub palm: f64,
     pub sideways: f64,
     pub proportions: Option<f64>,
-    /// Mean squared Euclidean distance after fitting each prediction to its marked hand.
+    /// Recording-reference alignment contribution, averaged over every crop in the batch.
     pub alignment: f64,
-    /// Batch mean of squared palm rotation in radians times reference radius squared, with zero for unmarked crops.
+    /// Saved-hand alignment contribution with the same denominator. Absent if no crop uses its baseline.
+    pub baseline_alignment: Option<f64>,
+    /// Palm rotation contribution from crops without an explicit orientation share.
     pub orientation: f64,
+    /// Contribution from crops with explicit shares, including their multipliers, before the session weight.
+    pub selected_orientation: Option<f64>,
     pub total: f64,
 }
 
@@ -323,7 +329,7 @@ impl FineTuner {
     pub fn step_single_pose_with_losses(
         &mut self, batch: &[(&TrainingCrop, &SinglePoseReference)], proportions: Option<&super::ProportionsLoss>,
     ) -> Result<SinglePoseLoss, String> {
-        let examples: Vec<_> = batch.iter().map(|&(crop, reference)| SinglePoseExample { crop, reference, orientation: None }).collect();
+        let examples: Vec<_> = batch.iter().map(|&(crop, reference)| SinglePoseExample { crop, reference, baseline_alignment: None, orientation: None }).collect();
         self.step_reviewed_single_pose(&examples, proportions)
     }
 
@@ -337,13 +343,16 @@ impl FineTuner {
         let targets: Vec<_> = batch.iter().flat_map(|item| item.reference.angles.0).collect();
         let palms: Vec<_> = batch.iter().map(|item| item.reference.palm).collect();
         let points = self.forward(&Tensor::cat(&features, 0));
-        let references: Vec<_> = batch.iter().map(|item| item.reference.landmarks).collect();
-        let alignment = alignment::errors(&points, &references)?.mean(Kind::Double);
+        let targets_3d: Vec<_> = batch.iter().map(|item| item.baseline_alignment.copied().unwrap_or(item.reference.landmarks)).collect();
+        let distances = alignment::errors(&points, &targets_3d)?;
+        let baseline: Vec<_> = batch.iter().map(|item| item.baseline_alignment.is_some()).collect();
+        let alignment = BatchLoss::from_errors(distances, batch.len() as i64, &baseline);
+        // The original recording sets the metric scale for orientation even on a baseline-aligned crop.
         let marked = batch.iter().enumerate().filter_map(|(index, item)| {
-            item.orientation.map(|target| (index, target, references[index].mean_squared_radius()))
+            item.orientation.map(|target| (index, target, item.reference.landmarks.mean_squared_radius()))
         });
         let orientation = orientation::loss(&points, marked)?;
-        let loss = &alignment + &orientation * ORIENTATION_WEIGHT;
+        let loss = &alignment.total + &orientation.total * ORIENTATION_WEIGHT;
 
         let points = points.detach();
         let targets = Tensor::from_slice(&targets).view([-1, ANGLE_COUNT as i64]);
@@ -357,8 +366,10 @@ impl FineTuner {
             palm: palm.double_value(&[]),
             sideways: sideways.double_value(&[]),
             proportions: ratios,
-            alignment: alignment.double_value(&[]),
-            orientation: orientation.double_value(&[]),
+            alignment: alignment.ordinary,
+            baseline_alignment: alignment.selected,
+            orientation: orientation.ordinary,
+            selected_orientation: orientation.selected,
             total: self.optimize(&loss)?,
         })
     }

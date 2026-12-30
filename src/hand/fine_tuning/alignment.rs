@@ -17,9 +17,9 @@ fn center(mut points: Points) -> Result<Points, String> {
     Ok(points)
 }
 
-/// Fixed target in the marked hand's units and the first marked view's orientation.
+/// Centered 3D landmarks that set the hand shape and metric scale for similarity fitting.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Reference(Points);
+pub struct Reference(Points);
 
 impl Reference {
     /// A fixed length scale for converting an angular displacement into a metric penalty.
@@ -27,8 +27,9 @@ impl Reference {
         self.0.norm_squared() / LANDMARK_COUNT as f64
     }
 
-    /// Rejects invalid marked points before an optimizer step can use them.
-    pub(super) fn new(points: &[[f32; 3]; LANDMARK_COUNT]) -> Result<Self, String> {
+    /// Builds a fixed target from all 21 metric landmarks in model order. The fit removes translation
+    /// and rotation, so a saved prediction can supply its landmarks directly in camera coordinates.
+    pub fn new(points: &[[f32; 3]; LANDMARK_COUNT]) -> Result<Self, String> {
         let points = Points::from_fn(|axis, i| f64::from(points[i][axis]));
         Ok(Self(center(points)?))
     }
