@@ -143,7 +143,8 @@ impl CropPreparer {
     }
 }
 
-/// Selects which layers receive optimizer updates during fine-tuning.
+/// Chooses the trainable layers and the number of extra depthwise filters feeding the metric head.
+/// Each added filter follows the depthwise layer's freeze setting. Its output weights belong to the head.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrainingArchitecture {
     /// Trains the metric landmark head while freezing the shared depthwise convolution.
@@ -152,6 +153,11 @@ pub enum TrainingArchitecture {
     DepthwiseOnly,
     /// Trains the final shared depthwise convolution and the metric landmark head.
     DepthwiseAndMetricHead,
+    /// Trains the original and added metric weights while keeping all depthwise filters fixed.
+    WidenedMetricHeadOnly { extra_channels: NonZeroUsize },
+    /// Freezes the entire metric head, including the zero weights on the copied channels.
+    /// Only the original shared filters receive a gradient from the metric loss.
+    WidenedDepthwiseOnly { extra_channels: NonZeroUsize },
     /// Trains both layers with the given number of extra depthwise outputs feeding the metric head.
     WidenedDepthwiseAndMetricHead { extra_channels: NonZeroUsize },
 }
@@ -162,6 +168,16 @@ impl TrainingArchitecture {
 
     /// Widening copies at most one additional filter from each original depthwise channel.
     pub const MAX_EXTRA_DEPTHWISE_CHANNELS: usize = CHANNELS as usize;
+
+    /// The same choice applies to the shared convolution and its copied filters.
+    fn trains_depthwise(self) -> bool {
+        !matches!(self, Self::MetricHeadOnly | Self::WidenedMetricHeadOnly { .. })
+    }
+
+    /// Freezing the metric head fixes both the original and added columns of its linear projection.
+    fn trains_metric_head(self) -> bool {
+        !matches!(self, Self::DepthwiseOnly | Self::WidenedDepthwiseOnly { .. })
+    }
 }
 
 enum ProportionsSupervision {
@@ -207,19 +223,9 @@ impl FineTuner {
         let [depthwise_weight, depthwise_bias, head_weight, head_bias] = model.weights();
         let variables = nn::VarStore::new(Device::Cpu);
         let root = variables.root();
-        let (train_depthwise, train_head, extra_depthwise) = match architecture {
-            TrainingArchitecture::MetricHeadOnly => (false, true, None),
-            TrainingArchitecture::DepthwiseOnly => (true, false, None),
-            TrainingArchitecture::DepthwiseAndMetricHead => (true, true, None),
-            TrainingArchitecture::WidenedDepthwiseAndMetricHead { extra_channels } => {
-                let max = TrainingArchitecture::MAX_EXTRA_DEPTHWISE_CHANNELS;
-                if extra_channels.get() > max {
-                    return Err(format!("cannot add {extra_channels} depthwise channels when only {max} original channels can be copied"));
-                }
-                let extra = ExtraDepthwise::new(&root, &depthwise_weight, &depthwise_bias, &head_weight, extra_channels);
-                (true, true, Some(extra))
-            }
-        };
+        let extra_depthwise = ExtraDepthwise::for_architecture(&root, &depthwise_weight, &depthwise_bias, &head_weight, architecture)?;
+        let train_depthwise = architecture.trains_depthwise();
+        let train_head = architecture.trains_metric_head();
         let filters = Tensor::from_slice(&depthwise_weight).view([1, 3, 3, CHANNELS]).permute([3, 0, 1, 2]).contiguous();
         let depthwise_weight = root.add("depthwise_weight", filters, train_depthwise);
         let depthwise_bias = root.add("depthwise_bias", Tensor::from_slice(&depthwise_bias), train_depthwise);
