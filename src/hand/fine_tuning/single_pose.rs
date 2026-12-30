@@ -346,7 +346,7 @@ impl FineTuner {
         let targets_3d: Vec<_> = batch.iter().map(|item| item.baseline_alignment.copied().unwrap_or(item.reference.landmarks)).collect();
         let distances = alignment::errors(&points, &targets_3d)?;
         let baseline: Vec<_> = batch.iter().map(|item| item.baseline_alignment.is_some()).collect();
-        let alignment = BatchLoss::from_errors(distances, batch.len() as i64, &baseline);
+        let alignment = BatchLoss::from_errors(distances, batch.len() as i64, &baseline, self.baseline_alignment_weight);
         // The original recording sets the metric scale for orientation even on a baseline-aligned crop.
         let marked = batch.iter().enumerate().filter_map(|(index, item)| {
             item.orientation.map(|target| (index, target, item.reference.landmarks.mean_squared_radius()))

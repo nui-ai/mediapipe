@@ -38,7 +38,7 @@ const SIDE: i64 = 7;
 const COORDINATES: i64 = 3 * LANDMARK_COUNT as i64;
 const XYZ_SCALE_METERS: f64 = 0.1;
 
-/// The optimizer receives the full mean. Plot readings split that same mean by frame selection.
+/// The optimizer receives the weighted mean. The plot receives each group's contribution before weighting.
 struct BatchLoss {
     total: Tensor,
     ordinary: f64,
@@ -48,15 +48,20 @@ struct BatchLoss {
 impl BatchLoss {
     /// Divide both groups by the full crop count, even if only a subset has an error measurement.
     /// Summing each group directly keeps a small contribution accurate when the other dominates.
-    fn from_errors(errors: Tensor, crops: i64, selected: &[bool]) -> Self {
-        let total = errors.sum(Kind::Double) / crops as f64;
+    fn from_errors(errors: Tensor, crops: i64, selected: &[bool], selected_weight: f64) -> Self {
         if !selected.contains(&true) {
+            let total = errors.sum(Kind::Double) / crops as f64;
             return Self { ordinary: total.double_value(&[]), total, selected: None };
         }
         let mask = Tensor::from_slice(selected);
-        let errors = errors.detach();
-        let contribution = |rows: &Tensor| errors.masked_select(rows).sum(Kind::Double).double_value(&[]) / crops as f64;
-        Self { total, ordinary: contribution(&mask.logical_not()), selected: Some(contribution(&mask)) }
+        let mean = |rows: &Tensor| errors.masked_select(rows).sum(Kind::Double) / crops as f64;
+        let ordinary = mean(&mask.logical_not());
+        let chosen = mean(&mask);
+        Self {
+            total: &ordinary + &chosen * selected_weight,
+            ordinary: ordinary.double_value(&[]),
+            selected: Some(chosen.double_value(&[])),
+        }
     }
 }
 
@@ -176,6 +181,7 @@ pub struct FineTuner {
     extra_depthwise: Option<ExtraDepthwise>,
     optimizer: nn::Optimizer,
     proportions_loss: Option<ProportionsSupervision>,
+    baseline_alignment_weight: f64,
 }
 
 impl FineTuner {
@@ -233,7 +239,18 @@ impl FineTuner {
             extra_depthwise,
             optimizer,
             proportions_loss: None,
+            baseline_alignment_weight: 1.0,
         })
+    }
+
+    /// Scales the optimizer contribution of crops aligned to their own saved hand.
+    /// The reported baseline alignment stays in squared meters for comparison between sessions.
+    pub fn with_baseline_alignment_weight(mut self, weight: f64) -> Result<Self, String> {
+        if !weight.is_finite() || weight <= 0.0 {
+            return Err("baseline alignment weight must be positive and finite".into());
+        }
+        self.baseline_alignment_weight = weight;
+        Ok(self)
     }
 
     /// Uses calibrated segment ratios as the sole supervision for every crop.
@@ -503,6 +520,22 @@ mod tests {
         assert!((updated.view([-1]) - predicted).abs().max().double_value(&[]) > 1e-7);
     }
 
+    /// The extra weight must reach the selected crop's gradient while the plot receives both raw contributions.
+    #[test]
+    fn selected_weight_scales_only_the_selected_gradient() {
+        for weight in [0.5, 1.0, 3.0] {
+            let errors = Tensor::from_slice(&[2.0_f64, 6.0]).set_requires_grad(true);
+            let loss = BatchLoss::from_errors(errors.shallow_clone(), 2, &[false, true], weight);
+            assert_eq!(loss.ordinary, 1.0);
+            assert_eq!(loss.selected, Some(3.0));
+            assert_eq!(loss.total.double_value(&[]), (2.0 + weight * 6.0) / 2.0);
+            loss.total.backward();
+            let gradients = Vec::<f64>::try_from(errors.grad()).unwrap();
+            assert_eq!(gradients[0], 0.5);
+            assert_eq!(gradients[1], weight * gradients[0]);
+        }
+    }
+
     /// A saved hand replaces the shape target only on its own row. Even a different baseline
     /// size must leave the orientation coefficient tied to the marked recording reference.
     #[cfg(feature = "bundled-runtime")]
@@ -510,7 +543,8 @@ mod tests {
     fn baseline_alignment_replaces_one_target_in_a_mixed_batch() {
         let runtime = Runtime::linked();
         let assets = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut trainer = FineTuner::new(&runtime, assets, 0.0001).unwrap();
+        let weight = 2.5;
+        let mut trainer = FineTuner::new(&runtime, assets, 0.0001).unwrap().with_baseline_alignment_weight(weight).unwrap();
         let crop = training_crop(&trainer);
         let mut hand = [[0.0_f32; 3]; LANDMARK_COUNT];
         trainer.forward(&crop.features).detach().copy_data(hand.as_flattened_mut(), LANDMARK_COUNT * 3);
@@ -532,7 +566,7 @@ mod tests {
         assert!((mixed.alignment - original.alignment / 2.0).abs() < 1e-12);
         assert!(mixed.baseline_alignment.unwrap() > 1e-8);
         assert_eq!(mixed.orientation, original.orientation);
-        let expected = mixed.alignment + mixed.baseline_alignment.unwrap() + ORIENTATION_WEIGHT * mixed.orientation;
+        let expected = mixed.alignment + weight * mixed.baseline_alignment.unwrap() + ORIENTATION_WEIGHT * mixed.orientation;
         assert!((mixed.total - expected).abs() < 1e-12);
     }
 

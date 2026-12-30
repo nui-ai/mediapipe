@@ -94,13 +94,13 @@ pub(super) fn loss<'a>(
     }
     let crops = predictions.size()[0];
     if rows.is_empty() {
-        return Ok(BatchLoss::from_errors(Tensor::zeros([0], (Kind::Double, predictions.device())), crops, &[]));
+        return Ok(BatchLoss::from_errors(Tensor::zeros([0], (Kind::Double, predictions.device())), crops, &[], 1.0));
     }
     let points = predictions.index_select(0, &Tensor::from_slice(&rows)).to_kind(Kind::Double);
     let predicted = axes(&points)?;
     let expected = Tensor::from_slice(targets.as_flattened().as_flattened()).view([-1, 3, 3]);
     let squared_angles = geodesic_angle(&predicted, &expected).square();
-    Ok(BatchLoss::from_errors(squared_angles * Tensor::from_slice(&coefficients), crops, &selected))
+    Ok(BatchLoss::from_errors(squared_angles * Tensor::from_slice(&coefficients), crops, &selected, 1.0))
 }
 
 #[cfg(test)]
