@@ -7,9 +7,12 @@ use tch::{Kind, Tensor};
 /// Multiplier for the radius-scaled orientation loss relative to unit-weight landmark alignment.
 pub const ORIENTATION_WEIGHT: f64 = 10.0;
 
-/// Three orthonormal directions in the metric head's crop coordinates.
+/// The desired palm axes in crop coordinates and this example's share of orientation supervision.
 #[derive(Clone, Copy, Debug)]
-pub struct OrientationTarget([[f64; 3]; 3]);
+pub struct OrientationTarget {
+    axes: [[f64; 3]; 3],
+    loss_multiplier: f64,
+}
 
 impl OrientationTarget {
     /// Removes the same viewport roll that inference adds to its metric output.
@@ -28,7 +31,17 @@ impl OrientationTarget {
         }
         let x = along.try_normalize(0.0).ok_or("the marked wrist and middle MCP coincide")?;
         let z = normal.try_normalize(0.0).ok_or("the marked index and pinky MCPs do not define a plane with the wrist-to-middle MCP direction")?;
-        Ok(Self([x.into(), z.cross(&x).into(), z.into()]))
+        Ok(Self { axes: [x.into(), z.cross(&x).into(), z.into()], loss_multiplier: 1.0 })
+    }
+
+    /// Scales this crop's orientation penalty and gradient before averaging over the full batch.
+    /// Landmark alignment and the session-wide orientation coefficient are independent of this setting.
+    pub fn with_loss_multiplier(mut self, factor: f64) -> Result<Self, String> {
+        if !factor.is_finite() || factor <= 0.0 {
+            return Err("orientation loss multiplier must be positive and finite".into());
+        }
+        self.loss_multiplier = factor;
+        Ok(self)
     }
 }
 
@@ -63,25 +76,25 @@ fn geodesic_angle(predicted: &Tensor, expected: &Tensor) -> Tensor {
     sine.atan2(&((trace - 1.0) * 0.5))
 }
 
-/// Only marked crops enter the palm calculation. Each contributes its squared geodesic angle times the reference radius squared.
-/// Dividing by all crops gives a mark the same coefficient regardless of its neighbors in the shuffled batch.
+/// Each eligible crop contributes its squared geodesic angle times the reference radius squared and its own multiplier.
+/// The denominator counts every crop, so boosting one target leaves the coefficients of its neighbors intact.
 pub(super) fn loss<'a>(
     predictions: &Tensor, marked: impl Iterator<Item = (usize, &'a OrientationTarget, f64)>,
 ) -> Result<Tensor, String> {
     let mut rows = Vec::new();
     let mut targets = Vec::new();
-    let mut squared_radii = Vec::new();
+    let mut coefficients = Vec::new();
     for (row, target, squared_radius) in marked {
         rows.push(row as i64);
-        targets.push(target.0);
-        squared_radii.push(squared_radius);
+        targets.push(target.axes);
+        coefficients.push(squared_radius * target.loss_multiplier);
     }
     if rows.is_empty() { return Ok(Tensor::zeros([], (Kind::Double, predictions.device()))); }
     let points = predictions.index_select(0, &Tensor::from_slice(&rows)).to_kind(Kind::Double);
     let predicted = axes(&points)?;
     let expected = Tensor::from_slice(targets.as_flattened().as_flattened()).view([-1, 3, 3]);
     let squared_angles = geodesic_angle(&predicted, &expected).square();
-    Ok((squared_angles * Tensor::from_slice(&squared_radii)).sum(Kind::Double) / predictions.size()[0] as f64)
+    Ok((squared_angles * Tensor::from_slice(&coefficients)).sum(Kind::Double) / predictions.size()[0] as f64)
 }
 
 #[cfg(test)]
@@ -108,6 +121,25 @@ mod tests {
         assert!(value.double_value(&[]) < 1e-12);
         value.backward();
         assert!(points.grad().abs().max().double_value(&[]) < 1e-6);
+    }
+
+    /// Equal errors in one minibatch isolate the per-target coefficient in both the mean and its derivatives.
+    #[test]
+    fn multiplier_scales_one_loss_and_its_gradient() {
+        let original = palm();
+        let target = OrientationTarget::from_recording(&original, 0.0).unwrap();
+        let boosted = target.with_loss_multiplier(100.0).unwrap();
+        let turned = original.map(|[x, y, z]| [-y, x, z]);
+        let batch = [turned, turned, turned];
+        let points = Tensor::from_slice(batch.as_flattened().as_flattened()).view([-1, 21, 3]).set_requires_grad(true);
+        let error = loss(&points, [(0, &target, 1.0), (1, &boosted, 1.0)].into_iter()).unwrap();
+        let expected = 101.0 * std::f64::consts::FRAC_PI_2.powi(2) / 3.0;
+        assert!((error.double_value(&[]) - expected).abs() < 1e-10);
+        error.backward();
+        let gradient = points.grad();
+        assert!(gradient.get(0).abs().max().double_value(&[]) > 0.1);
+        assert!((gradient.get(1) - gradient.get(0) * 100.0).abs().max().double_value(&[]) < 1e-4);
+        assert_eq!(gradient.get(2).abs().max().double_value(&[]), 0.0);
     }
 
     /// A quarter turn costs the full squared angle about any axis. Unmarked crops contribute no gradient.
