@@ -198,6 +198,31 @@ mod tests {
         assert!(gradient.get(2).get(20).get(0).double_value(&[]) < 0.0);
     }
 
+    /// Only violations below the two lower bounds should move. The valid second hand still
+    /// counts in the mean, as do the in-range hinges in the first hand.
+    #[test]
+    fn flexion_overage_only_pushes_hinges_up_to_their_lower_bounds() {
+        let limits = Tensor::from_slice(&[-0.2_f32, -0.1]).repeat([4, 1]);
+        let term = FlexionOverage { lower_bounds: limits, mode: FlexionOverageMode::Only };
+        let mut values = [[0.0_f32; ANGLE_COUNT]; 2];
+        values[0][0] = -1.0;
+        values[0][1] = -0.45;
+        values[0][2] = 2.0;
+        values[0][4] = -0.2;
+        values[0][5] = -0.1;
+        values[0][10] = -0.15;
+        values[0][11] = -0.35;
+        let pose = Tensor::from_slice(values.as_flattened()).view([2, -1]).set_requires_grad(true);
+        let loss = term.loss(&pose);
+        assert!((loss.double_value(&[]) - 2.0 * 0.25_f64.powi(2) / 16.0).abs() < 1e-8);
+        loss.backward();
+        let expected = Tensor::zeros_like(&pose);
+        for index in [1, 11] {
+            let _ = expected.get(0).get(index).fill_(-0.5 / 16.0);
+        }
+        assert!((pose.grad() - expected).abs().max().double_value(&[]) < 1e-7);
+    }
+
     /// Signed palmward flexion survives a mirror and an exchange of hand labels.
     #[test]
     fn flexion_is_signed_and_pose_is_view_independent() {
@@ -266,6 +291,8 @@ pub struct SinglePoseLoss {
     pub orientation: f64,
     /// Contribution from crops with explicit shares, including their multipliers, before the session weight.
     pub selected_orientation: Option<f64>,
+    /// Mean squared radians below the lower PIP and DIP limits, before weighting.
+    pub flexion_overage: Option<f64>,
     pub total: f64,
 }
 
@@ -319,7 +346,55 @@ pub fn measure_single_pose(
     }).collect()
 }
 
+/// Chooses whether the lower-limit penalty replaces the usual objective or augments it.
+#[derive(Clone, Copy, Debug)]
+pub enum FlexionOverageMode {
+    /// Use the mean squared overage alone and report the other terms for comparison.
+    Only,
+    /// Add the raw overage times this coefficient to the usual objective.
+    Additional(f64),
+}
+
+impl FlexionOverageMode {
+    pub fn weight(self) -> f64 {
+        match self {
+            Self::Only => 1.0,
+            Self::Additional(weight) => weight,
+        }
+    }
+}
+
+/// Lower bounds broadcast over the batch, with one PIP/DIP pair per non-thumb finger.
+pub(super) struct FlexionOverage {
+    lower_bounds: Tensor,
+    mode: FlexionOverageMode,
+}
+
+impl FlexionOverage {
+    fn loss(&self, pose: &Tensor) -> Tensor {
+        // The first twelve pose angles are signed MCP, PIP and DIP bends from index to pinky.
+        // Include all eight hinges in the denominator, even when only one bends too far backward.
+        let hinges = pose.narrow(1, 0, 12).view([-1, 4, 3]).narrow(2, 1, 2);
+        (&self.lower_bounds - hinges).relu().square().mean(Kind::Float)
+    }
+}
+
 impl FineTuner {
+    /// Penalizes only flexion below the supplied signed limits on single-pose crops.
+    /// Supply one [PIP, DIP] pair in radians for each finger from index to pinky.
+    pub fn with_flexion_overage(mut self, lower_bounds: [[f32; 2]; 4], mode: FlexionOverageMode) -> Result<Self, String> {
+        let weight = mode.weight();
+        if !weight.is_finite() || weight <= 0.0 {
+            return Err("flexion overage weight must be positive and finite".into());
+        }
+        if !lower_bounds.as_flattened().iter().all(|angle| angle.is_finite()) {
+            return Err("flexion lower bounds must be finite".into());
+        }
+        let lower_bounds = Tensor::from_slice(lower_bounds.as_flattened()).view([4, 2]);
+        self.flexion_overage = Some(FlexionOverage { lower_bounds, mode });
+        Ok(self)
+    }
+
     /// Trains on similarity-aligned 3D landmark error.
     pub fn step_single_pose(&mut self, batch: &[(&TrainingCrop, &SinglePoseReference)]) -> Result<f64, String> {
         Ok(self.step_single_pose_with_losses(batch, None)?.total)
@@ -333,7 +408,8 @@ impl FineTuner {
         self.step_reviewed_single_pose(&examples, proportions)
     }
 
-    /// Applies the orientation term before similarity fitting can remove rotation. Both terms use the whole batch as denominator.
+    /// Orientation and optional flexion supervision use the predicted hand before alignment.
+    /// Every component uses the full crop count, including crops without an orientation target.
     pub fn step_reviewed_single_pose(
         &mut self, batch: &[SinglePoseExample<'_>], proportions: Option<&super::ProportionsLoss>,
     ) -> Result<SinglePoseLoss, String> {
@@ -352,14 +428,24 @@ impl FineTuner {
             item.orientation.map(|target| (index, target, item.reference.landmarks.mean_squared_radius()))
         });
         let orientation = orientation::loss(&points, marked)?;
-        let loss = &alignment.total + &orientation.total * ORIENTATION_WEIGHT;
+        let mut loss = &alignment.total + &orientation.total * ORIENTATION_WEIGHT;
 
+        // Only the optional lower-limit penalty needs a gradient through the angle measurements.
+        let angle_points = if self.flexion_overage.is_some() { points.shallow_clone() } else { points.detach() };
+        let (pose, sideways) = pose_angles(&angle_points, &sides);
+        let flexion_overage = self.flexion_overage.as_ref().map(|term| {
+            let overage = term.loss(&pose);
+            loss = match term.mode {
+                FlexionOverageMode::Only => overage.shallow_clone(),
+                FlexionOverageMode::Additional(weight) => &loss + &overage * weight,
+            };
+            overage.double_value(&[])
+        });
         let points = points.detach();
         let targets = Tensor::from_slice(&targets).view([-1, ANGLE_COUNT as i64]);
-        let (pose, sideways) = pose_angles(&points, &sides);
-        let pose = angle_loss(&pose, &targets);
+        let pose = angle_loss(&pose.detach(), &targets);
         let palm = palm_loss(&points, &palms)?;
-        let sideways = hinge_loss(&sideways);
+        let sideways = hinge_loss(&sideways.detach());
         let ratios = proportions.map(|fit| fit.errors(&points).mean(Kind::Float).double_value(&[]));
         Ok(SinglePoseLoss {
             pose: pose.double_value(&[]),
@@ -370,6 +456,7 @@ impl FineTuner {
             baseline_alignment: alignment.selected,
             orientation: orientation.ordinary,
             selected_orientation: orientation.selected,
+            flexion_overage,
             total: self.optimize(&loss)?,
         })
     }

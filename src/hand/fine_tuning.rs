@@ -25,7 +25,7 @@ use crate::{
 pub use self::alignment::Reference as AlignmentTarget;
 pub use self::angles::{AngleStatistics, ReferencePose, SegmentAngle};
 pub use self::orientation::{OrientationTarget, ORIENTATION_WEIGHT};
-pub use self::single_pose::{SinglePoseExample, SinglePoseAngles, SinglePoseReference, SinglePoseLoss, PoseReading, measure_single_pose};
+pub use self::single_pose::{FlexionOverageMode, SinglePoseExample, SinglePoseAngles, SinglePoseReference, SinglePoseLoss, PoseReading, measure_single_pose};
 use self::gradnorm::ReferenceBalance;
 use self::widened_depthwise::ExtraDepthwise;
 pub use self::gradnorm::{ReferenceLossEpoch, ReferencePoseLoss};
@@ -198,6 +198,7 @@ pub struct FineTuner {
     optimizer: nn::Optimizer,
     proportions_loss: Option<ProportionsSupervision>,
     baseline_alignment_weight: f64,
+    flexion_overage: Option<single_pose::FlexionOverage>,
 }
 
 impl FineTuner {
@@ -246,6 +247,7 @@ impl FineTuner {
             optimizer,
             proportions_loss: None,
             baseline_alignment_weight: 1.0,
+            flexion_overage: None,
         })
     }
 
