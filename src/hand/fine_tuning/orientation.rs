@@ -4,8 +4,8 @@ use super::{BatchLoss, LANDMARK_COUNT};
 use nalgebra::Vector3;
 use tch::{Kind, Tensor};
 
-/// Multiplier for the radius-scaled orientation loss relative to unit-weight landmark alignment.
-pub const ORIENTATION_WEIGHT: f64 = 10.0;
+/// Multiplier for squared palm rotation relative to squared hand shape angle.
+pub const ORIENTATION_WEIGHT: f64 = 1.0;
 
 /// The desired palm axes in crop coordinates and this example's share of orientation supervision.
 #[derive(Clone, Copy, Debug)]
@@ -77,19 +77,26 @@ fn geodesic_angle(predicted: &Tensor, expected: &Tensor) -> Tensor {
     sine.atan2(&((trace - 1.0) * 0.5))
 }
 
-/// Each eligible crop contributes its squared geodesic angle times the reference radius squared and its own multiplier.
-/// The denominator counts every crop, so boosting one target leaves the coefficients of its neighbors intact.
+/// Each eligible crop contributes its squared palm angle in radians times its own multiplier.
 pub(super) fn loss<'a>(
+    predictions: &Tensor, marked: impl Iterator<Item = (usize, &'a OrientationTarget)>,
+) -> Result<BatchLoss, String> {
+    scaled_loss(predictions, marked.map(|(row, target)| (row, target, 1.0)))
+}
+
+/// A scale of one gives squared radians. The original metric loss used the recording's mean squared radius.
+/// The denominator counts every crop, so boosting one target leaves the coefficients of its neighbors intact.
+fn scaled_loss<'a>(
     predictions: &Tensor, marked: impl Iterator<Item = (usize, &'a OrientationTarget, f64)>,
 ) -> Result<BatchLoss, String> {
     let mut rows = Vec::new();
     let mut targets = Vec::new();
     let mut coefficients = Vec::new();
     let mut selected = Vec::new();
-    for (row, target, squared_radius) in marked {
+    for (row, target, scale) in marked {
         rows.push(row as i64);
         targets.push(target.axes);
-        coefficients.push(squared_radius * target.loss_multiplier.unwrap_or(1.0));
+        coefficients.push(scale * target.loss_multiplier.unwrap_or(1.0));
         selected.push(target.loss_multiplier.is_some());
     }
     let crops = predictions.size()[0];
@@ -123,7 +130,7 @@ mod tests {
         marked[8] = [1.0, 9.0, -10.0];
         let target = OrientationTarget::from_recording(&marked, std::f32::consts::FRAC_PI_2).unwrap();
         let points = Tensor::from_slice(palm().as_flattened()).view([1, 21, 3]).set_requires_grad(true);
-        let value = loss(&points, [(0, &target, 1.0)].into_iter()).unwrap().total;
+        let value = loss(&points, [(0, &target)].into_iter()).unwrap().total;
         assert!(value.double_value(&[]) < 1e-12);
         value.backward();
         assert!(points.grad().abs().max().double_value(&[]) < 1e-6);
@@ -138,7 +145,7 @@ mod tests {
         let turned = original.map(|[x, y, z]| [-y, x, z]);
         let batch = [turned, turned, turned];
         let points = Tensor::from_slice(batch.as_flattened().as_flattened()).view([-1, 21, 3]).set_requires_grad(true);
-        let readings = loss(&points, [(0, &target, 1.0), (1, &boosted, 1.0)].into_iter()).unwrap();
+        let readings = loss(&points, [(0, &target), (1, &boosted)].into_iter()).unwrap();
         let unit = std::f64::consts::FRAC_PI_2.powi(2) / 3.0;
         assert!((readings.ordinary - unit).abs() < 1e-10);
         assert!((readings.selected.unwrap() - 100.0 * unit).abs() < 1e-10);
@@ -166,8 +173,8 @@ mod tests {
             let matching = OrientationTarget::from_recording(&turned, 0.0).unwrap();
             let batch = [original, turned, turned];
             let points = Tensor::from_slice(batch.as_flattened().as_flattened()).view([-1, 21, 3]).set_requires_grad(true);
-            let error = loss(&points, [(1, &target, 4.0), (2, &matching, 1.0)].into_iter()).unwrap().total;
-            let expected = 4.0 * std::f64::consts::FRAC_PI_2.powi(2) / 3.0;
+            let error = loss(&points, [(1, &target), (2, &matching)].into_iter()).unwrap().total;
+            let expected = std::f64::consts::FRAC_PI_2.powi(2) / 3.0;
             assert!((error.double_value(&[]) - expected).abs() < 1e-10);
             error.backward();
             let gradient = points.grad();
@@ -177,7 +184,23 @@ mod tests {
             assert!(gradient.get(1).abs().max().double_value(&[]) > 0.1);
             assert_eq!(gradient.get(1).get(8).abs().max().double_value(&[]), 0.0);
             let updated = points.detach() - gradient * 0.01;
-            assert!(loss(&updated, [(1, &target, 4.0)].into_iter()).unwrap().total.double_value(&[]) < expected);
+            assert!(loss(&updated, [(1, &target)].into_iter()).unwrap().total.double_value(&[]) < expected);
+        }
+    }
+
+    /// The former metric penalty ties the cost of the same rotation to the recording's hand size.
+    #[test]
+    fn metric_orientation_scales_with_squared_radius() {
+        let original = palm();
+        let target = OrientationTarget::from_recording(&original, 0.0).unwrap();
+        let turned = original.map(|[x, y, z]| [-y, x, z]);
+        let points = Tensor::from_slice(turned.as_flattened()).view([1, 21, 3]);
+        let angular = loss(&points, [(0, &target)].into_iter()).unwrap().ordinary;
+        for size in [1.0, 2.0] {
+            let hand = original.map(|point| point.map(|x| x * size));
+            let squared_radius = super::super::AlignmentTarget::new(&hand).unwrap().mean_squared_radius();
+            let metric = scaled_loss(&points, [(0, &target, squared_radius)].into_iter()).unwrap().ordinary;
+            assert!((metric - squared_radius * angular).abs() < 1e-12);
         }
     }
 
@@ -189,7 +212,7 @@ mod tests {
         let target = OrientationTarget::from_recording(&original, 0.0).unwrap();
         let rotated = original.map(|[x, y, z]| [z, x, y]);
         let points = Tensor::from_slice(rotated.as_flattened()).view([1, 21, 3]);
-        let value = loss(&points, [(0, &target, 1.0)].into_iter()).unwrap().total;
+        let value = loss(&points, [(0, &target)].into_iter()).unwrap().total;
         let radians = 2.0 * std::f64::consts::PI / 3.0;
         assert!((value.double_value(&[]) - radians.powi(2)).abs() < 1e-12);
     }
@@ -207,7 +230,7 @@ mod tests {
             let x = original.select(2, 0);
             let y = original.select(2, 1);
             let rotated = Tensor::stack(&[&x * &cos - &y * &sin, &x * &sin + &y * &cos, original.select(2, 2)], 2);
-            let value = loss(&rotated, [(0, &target, 1.0)].into_iter()).unwrap().total;
+            let value = loss(&rotated, [(0, &target)].into_iter()).unwrap().total;
             let shortest = if angle > PI { angle - 2.0 * PI } else { angle };
             assert!((value.double_value(&[]) - shortest.powi(2)).abs() < 1e-12);
             value.backward();
@@ -216,7 +239,7 @@ mod tests {
 
         let opposite = palm().map(|[x, y, z]| [-x, -y, z]);
         let points = Tensor::from_slice(opposite.as_flattened()).view([1, 21, 3]).set_requires_grad(true);
-        let value = loss(&points, [(0, &target, 1.0)].into_iter()).unwrap().total;
+        let value = loss(&points, [(0, &target)].into_iter()).unwrap().total;
         assert!((value.double_value(&[]) - PI.powi(2)).abs() < 1e-12);
         value.backward();
         assert_eq!(points.grad().isfinite().all().int64_value(&[]), 1);
@@ -231,6 +254,6 @@ mod tests {
         let points = Tensor::from_slice(invalid.as_flattened()).view([1, 21, 3]);
         assert_eq!(loss(&points, std::iter::empty()).unwrap().total.double_value(&[]), 0.0);
         let target = OrientationTarget::from_recording(&palm(), 0.0).unwrap();
-        assert!(loss(&points, [(0, &target, 1.0)].into_iter()).is_err());
+        assert!(loss(&points, [(0, &target)].into_iter()).is_err());
     }
 }

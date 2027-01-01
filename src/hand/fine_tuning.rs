@@ -25,7 +25,7 @@ use crate::{
 pub use self::alignment::Reference as AlignmentTarget;
 pub use self::angles::{AngleStatistics, ReferencePose, SegmentAngle};
 pub use self::orientation::{OrientationTarget, ORIENTATION_WEIGHT};
-pub use self::single_pose::{FlexionOverageMode, SinglePoseExample, SinglePoseAngles, SinglePoseReference, SinglePoseLoss, PoseReading, measure_single_pose};
+pub use self::single_pose::{SinglePoseExample, SinglePoseAngles, SinglePoseReference, SinglePoseLoss, PoseReading, measure_single_pose};
 use self::gradnorm::ReferenceBalance;
 use self::widened_depthwise::ExtraDepthwise;
 pub use self::gradnorm::{ReferenceLossEpoch, ReferencePoseLoss};
@@ -198,7 +198,6 @@ pub struct FineTuner {
     optimizer: nn::Optimizer,
     proportions_loss: Option<ProportionsSupervision>,
     baseline_alignment_weight: f64,
-    flexion_overage: Option<single_pose::FlexionOverage>,
 }
 
 impl FineTuner {
@@ -247,12 +246,11 @@ impl FineTuner {
             optimizer,
             proportions_loss: None,
             baseline_alignment_weight: 1.0,
-            flexion_overage: None,
         })
     }
 
     /// Scales the optimizer contribution of crops aligned to their own saved hand.
-    /// The reported baseline alignment stays in squared meters for comparison between sessions.
+    /// The reported baseline alignment is the unweighted contribution in squared radians.
     pub fn with_baseline_alignment_weight(mut self, weight: f64) -> Result<Self, String> {
         if !weight.is_finite() || weight <= 0.0 {
             return Err("baseline alignment weight must be positive and finite".into());
@@ -501,6 +499,16 @@ mod tests {
         trainer.crop_preparer().unwrap().prepare(&image, rect).unwrap()
     }
 
+    /// Use the same two-row forward pass as the training step so batch-dependent float rounding
+    /// cannot introduce a shape or orientation discrepancy when constructing an exact target.
+    #[cfg(feature = "bundled-runtime")]
+    fn paired_prediction(trainer: &FineTuner, crop: &TrainingCrop) -> [[f32; 3]; LANDMARK_COUNT] {
+        let features = Tensor::cat(&[&crop.features, &crop.features], 0);
+        let mut hand = [[0.0_f32; 3]; LANDMARK_COUNT];
+        trainer.forward(&features).get(0).copy_data(hand.as_flattened_mut(), LANDMARK_COUNT * 3);
+        hand
+    }
+
     /// The optimizer must see a frame-specific rotation even if the shape term can fit it exactly.
     #[cfg(feature = "bundled-runtime")]
     #[test]
@@ -509,9 +517,7 @@ mod tests {
         let assets = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut trainer = FineTuner::new(&runtime, assets, 0.0001).unwrap();
         let crop = training_crop(&trainer);
-        let predicted = trainer.forward(&crop.features).detach().view([-1]);
-        let mut points = [[0.0_f32; 3]; LANDMARK_COUNT];
-        predicted.copy_data(points.as_flattened_mut(), LANDMARK_COUNT * 3);
+        let points = paired_prediction(&trainer, &crop);
         let reference = SinglePoseReference::measure(&points, crop.original_prediction().handedness).unwrap();
         let rotated = points.map(|[x, y, z]| [-y, x, z]);
         let target = OrientationTarget::from_recording(&rotated, 0.0).unwrap();
@@ -522,10 +528,10 @@ mod tests {
         let readings = trainer.step_reviewed_single_pose(&batch, None).unwrap();
         assert!(readings.alignment < 1e-12);
         assert!(readings.orientation > 0.0);
-        assert_eq!(readings.total, readings.alignment + ORIENTATION_WEIGHT * readings.orientation);
-        let updated = trainer.forward(&crop.features);
+        assert_eq!(readings.total, readings.alignment + readings.orientation);
+        let updated = Tensor::from_slice(paired_prediction(&trainer, &crop).as_flattened());
         assert!(updated.isfinite().all().int64_value(&[]) == 1);
-        assert!((updated.view([-1]) - predicted).abs().max().double_value(&[]) > 1e-7);
+        assert!((updated - Tensor::from_slice(points.as_flattened())).abs().max().double_value(&[]) > 1e-7);
     }
 
     /// The extra weight must reach the selected crop's gradient while the plot receives both raw contributions.
@@ -544,8 +550,7 @@ mod tests {
         }
     }
 
-    /// A saved hand replaces the shape target only on its own row. Even a different baseline
-    /// size must leave the orientation coefficient tied to the marked recording reference.
+    /// A saved hand replaces the shape target only on its own row. Both angular losses ignore its size.
     #[cfg(feature = "bundled-runtime")]
     #[test]
     fn baseline_alignment_replaces_one_target_in_a_mixed_batch() {
@@ -554,8 +559,7 @@ mod tests {
         let weight = 2.5;
         let mut trainer = FineTuner::new(&runtime, assets, 0.0001).unwrap().with_baseline_alignment_weight(weight).unwrap();
         let crop = training_crop(&trainer);
-        let mut hand = [[0.0_f32; 3]; LANDMARK_COUNT];
-        trainer.forward(&crop.features).detach().copy_data(hand.as_flattened_mut(), LANDMARK_COUNT * 3);
+        let hand = paired_prediction(&trainer, &crop);
         let mut marked = hand;
         marked[8][2] += 0.01;
         let reference = SinglePoseReference::measure(&marked, crop.original_prediction().handedness).unwrap();
@@ -572,7 +576,8 @@ mod tests {
         assert_eq!(original.baseline_alignment, None);
         assert!(original.alignment > 1e-8);
         assert!((mixed.alignment - original.alignment / 2.0).abs() < 1e-12);
-        assert!(mixed.baseline_alignment.unwrap() > 1e-8);
+        assert!((mixed.baseline_alignment.unwrap() - original.alignment / 2.0).abs() < 1e-12);
+        assert!((mixed.orientation - std::f64::consts::FRAC_PI_2.powi(2)).abs() < 1e-12);
         assert_eq!(mixed.orientation, original.orientation);
         let expected = mixed.alignment + weight * mixed.baseline_alignment.unwrap() + ORIENTATION_WEIGHT * mixed.orientation;
         assert!((mixed.total - expected).abs() < 1e-12);

@@ -22,7 +22,8 @@ fn center(mut points: Points) -> Result<Points, String> {
 pub struct Reference(Points);
 
 impl Reference {
-    /// A fixed length scale for converting an angular displacement into a metric penalty.
+    /// The original orientation penalty used the recording's squared radius to convert radians squared to metric units.
+    #[cfg(test)]
     pub(super) fn mean_squared_radius(&self) -> f64 {
         self.0.norm_squared() / LANDMARK_COUNT as f64
     }
@@ -58,10 +59,10 @@ impl Reference {
     }
 }
 
-/// Returns one mean squared 3D distance per crop, in squared reference units.
-/// Only the fit is detached. At its minimum, refitting contributes zero to the first derivative
-/// of this same squared error. Rotating the residual back avoids a batched matrix multiply.
-pub(super) fn errors(points: &Tensor, references: &[Reference]) -> Result<Tensor, String> {
+/// Pairs each scaled prediction with its reference in the prediction's axes, avoiding a batched rotation.
+/// The fitted rotation and scale minimize squared distance, so their derivatives contribute zero
+/// to the gradient of that distance. The centered prediction stays on the gradient path.
+fn aligned_landmarks(points: &Tensor, references: &[Reference]) -> Result<(Tensor, Tensor), String> {
     if points.size() != [references.len() as i64, LANDMARK_COUNT as i64, 3] || references.is_empty() {
         return Err("hand alignment requires one reference for each 21-point prediction".into());
     }
@@ -79,8 +80,33 @@ pub(super) fn errors(points: &Tensor, references: &[Reference]) -> Result<Tensor
         scales.push(scale);
     }
     let targets = Tensor::from_slice(targets.as_flattened()).view_as(&centered);
-    let residual = centered * Tensor::from_slice(&scales).view([-1, 1, 1]) - targets;
+    let fitted = centered * Tensor::from_slice(&scales).view([-1, 1, 1]);
+    Ok((fitted, targets))
+}
+
+/// Returns one mean squared 3D distance per crop, in squared reference units.
+pub(super) fn errors(points: &Tensor, references: &[Reference]) -> Result<Tensor, String> {
+    let (fitted, targets) = aligned_landmarks(points, references)?;
+    let residual = fitted - targets;
     Ok(residual.square().sum_dim_intlist(&[1_i64, 2][..], false, Kind::Double) / LANDMARK_COUNT as f64)
+}
+
+/// Returns one shape loss per crop in squared radians. Each centered hand forms a 63D vector.
+/// After rotation, the optimal scale projects the reference onto the prediction.
+/// The perpendicular residual and the projection have lengths proportional to sin and cos
+/// of the shape angle. Using atan2 on those lengths keeps the gradient finite at agreement
+/// and avoids rounding the normalized residual to one before asin near a right angle.
+///
+/// For a fixed reference, the squared angle increases monotonically with mean squared distance.
+/// Backpropagation therefore scales each landmark's own 3D residual gradient by the same
+/// positive factor per crop, keeping the direction and relative strength of each correction.
+pub(super) fn squared_shape_angles(points: &Tensor, references: &[Reference]) -> Result<Tensor, String> {
+    let (fitted, targets) = aligned_landmarks(points, references)?;
+    let residual_length = (&fitted - &targets).norm_scalaropt_dim(2.0, [1, 2], false);
+    // The fitted length has the right value but its scale is detached, so differentiate the projection explicitly.
+    let dot = (&fitted * &targets).sum_dim_intlist(&[1_i64, 2][..], false, Kind::Double);
+    let projection = dot / fitted.norm_scalaropt_dim(2.0, [1, 2], false);
+    Ok(residual_length.atan2(&projection).square())
 }
 
 #[cfg(test)]
@@ -113,9 +139,60 @@ mod tests {
         assert!((values[2] - values[3]).abs() < 1e-12);
     }
 
-    /// Refitting at both perturbations catches reversed scale, transposed rotations and detached predictions.
+    /// Swapping the long and short axes gives a cosine of 4/5. Changing target size cannot change the angle.
+    #[test]
+    fn shape_angle_ignores_reference_size_and_has_a_finite_gradient_at_agreement() {
+        let mut hand = [[0.0_f32; 3]; LANDMARK_COUNT];
+        hand[5][0] = -2.0;
+        hand[17][0] = 2.0;
+        hand[0][1] = -1.0;
+        hand[9][1] = 1.0;
+        let reference = Reference::new(&hand).unwrap();
+        let large = Reference::new(&hand.map(|point| point.map(|x| x * 8.0))).unwrap();
+        let changed = hand.map(|[x, y, z]| [x * 0.5, y * 2.0, z]);
+        let batch = [hand, changed, changed];
+        let points = Tensor::from_slice(batch.as_flattened().as_flattened()).view([-1, 21, 3]).set_requires_grad(true);
+        let angles = squared_shape_angles(&points, &[reference, reference, large]).unwrap();
+        let expected = 0.8_f64.acos().powi(2);
+        assert_eq!(angles.double_value(&[0]), 0.0);
+        for row in [1, 2] {
+            assert!((angles.double_value(&[row]) - expected).abs() < 1e-12);
+        }
+        angles.sum(Kind::Double).backward();
+        let gradient = points.grad();
+        assert_eq!(gradient.get(0).abs().max().double_value(&[]), 0.0);
+        assert!((gradient.get(1) - gradient.get(2)).abs().max().double_value(&[]) < 1e-7);
+    }
+
+    /// Nearly perpendicular shapes can have a residual that rounds to the full reference length.
+    #[test]
+    fn nearly_orthogonal_shapes_still_give_a_finite_correction() {
+        let mut hand = [[0.0_f32; 3]; LANDMARK_COUNT];
+        hand[5][0] = -1.0;
+        hand[17][0] = 1.0;
+        hand[0][1] = -1e-10;
+        hand[9][1] = 1e-10;
+        let reference = Reference::new(&hand).unwrap();
+        let swapped = hand.map(|[x, y, z]| [x * 1e-10, y * 1e10, z]);
+        let points = Tensor::from_slice(swapped.as_flattened()).view([1, 21, 3]).set_requires_grad(true);
+        let angle = squared_shape_angles(&points, &[reference]).unwrap();
+        let expected = std::f64::consts::FRAC_PI_2 - 2.0 * 1e-10_f64.atan();
+        assert!((angle.double_value(&[0]) - expected.powi(2)).abs() < 1e-12);
+        angle.backward();
+        assert_eq!(points.grad().isfinite().all().int64_value(&[]), 1);
+        assert!(points.grad().abs().max().double_value(&[]) > 0.1);
+    }
+
+    /// Refitting at both perturbations checks the gradient through every landmark coordinate.
     #[test]
     fn gradient_matches_refitted_central_differences_even_for_a_flat_hand() {
+        for measure in [errors, squared_shape_angles] {
+            check_gradient(measure);
+        }
+    }
+
+    /// Compare autograd with a fresh similarity fit for each perturbation of a single crop.
+    fn check_gradient(measure: fn(&Tensor, &[Reference]) -> Result<Tensor, String>) {
         for flat in [false, true] {
             let mut hand = target();
             if flat { for point in &mut hand { point[2] = 0.0; } }
@@ -125,7 +202,7 @@ mod tests {
             xyz[13][2] -= 0.4;
             let evaluate = |values: &[[f64; 3]; LANDMARK_COUNT]| {
                 let points = Tensor::from_slice(values.as_flattened()).view([1, 21, 3]).set_requires_grad(true);
-                let loss = errors(&points, &[reference]).unwrap().mean(Kind::Double);
+                let loss = measure(&points, &[reference]).unwrap().mean(Kind::Double);
                 (points, loss)
             };
             let (points, loss) = evaluate(&xyz);
